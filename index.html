@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+    <title>Melbourne Bus &amp; Tram Routes — mohanwadia.com</title>
+    <meta name="description"
+        content="Every metropolitan Melbourne bus and tram route, drawn from PTV GTFS schedule data. Click a route to see its path and timetable details.">
+
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link
+        href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap"
+        rel="stylesheet">
+
+    <link rel="stylesheet" href="styles.css">
+</head>
+
+<body>
+
+    <div id="map"></div>
+
+    <div id="sa2-hover-tooltip" class="sa2-tooltip"
+        style="position:fixed; display:none; z-index:2000; pointer-events:none; max-width:220px;"></div>
+    <div id="route-hover-tooltip" class="sa2-tooltip"
+        style="position:fixed; display:none; z-index:2000; pointer-events:none; max-width:240px;"></div>
+
+    <div id="panel">
+        <div class="panel-head">
+            <p class="eyebrow">Melbourne Transit</p>
+            <h1>Bus &amp; Tram Routes</h1>
+            <p class="sub"><span id="route-count">–</span> routes · PTV GTFS schedule data</p>
+        </div>
+
+        <div class="search-wrap">
+            <input id="search" type="text" placeholder="Search by number or destination…" autocomplete="off">
+        </div>
+
+        <div id="list"></div>
+
+        <div id="detail"></div>
+
+        <div class="credit">
+            Route paths from <a
+                href="https://discover.data.vic.gov.au/dataset/timetable-and-geographic-information-gtfs"
+                target="_blank" rel="noopener">PTV GTFS timetable data</a>, Dept. of Transport &amp; Planning Victoria.
+            Basemap © <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>, © <a
+                href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>
+            contributors.
+        </div>
+    </div>
+
+    <div id="freq-control">
+        <p class="freq-label">Frequency</p>
+        <select id="freq-select">
+            <option value="weekday_am_peak">Weekday AM Peak</option>
+            <option value="weekday_midday" selected>Weekday Midday</option>
+            <option value="weekday_offpeak">Weekday Evening</option>
+            <option value="saturday_midday">Saturday Midday</option>
+            <option value="sunday_midday">Sunday Midday</option>
+        </select>
+        <div class="freq-legend" id="freq-legend"></div>
+
+        <div id="type-control">
+            <p class="freq-label">Route type</p>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" class="route-type-toggle" data-type="bus" checked>
+                <span>Bus</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" class="route-type-toggle" data-type="tram" checked>
+                <span>Tram</span>
+            </label>
+        </div>
+
+        <div id="sa2-control">
+            <p class="freq-label">Choropleth</p>
+            <select id="sa2-select">
+                <option value="" selected>Off</option>
+                <option value="pt400">Any PT within 400m</option>
+                <option value="pt800hq">High-quality PT within 800m</option>
+                <option value="seifa_decile">SEIFA decile</option>
+                <option value="population">Population</option>
+                <option value="dwellings">Dwellings</option>
+
+            </select>
+            <div class="sa2-legend" id="sa2-legend">
+                <div class="sa2-gradient-bar" id="sa2-gradient-bar"></div>
+                <div class="sa2-legend-labels">
+                    <span id="sa2-legend-min">–</span>
+                    <span id="sa2-legend-max">–</span>
+                </div>
+                <div class="sa2-legend-caption" id="sa2-legend-caption"></div>
+            </div>
+        </div>
+
+        <div id="dots-control">
+            <p class="freq-label">Dot Density</p>
+            <select id="dots-select">
+                <option value="" selected>Off</option>
+                <option value="served_pt400">Dwellings served by PT</option>
+                <option value="isolated_pt400">Dwellings isolated from PT</option>
+                <option value="served_pt800hq">Dwellings served by high-quality PT</option>
+                <option value="isolated_pt800hq">Dwellings isolated from high-quality PT</option>
+            </select>
+            <div class="sa2-legend" id="dots-legend">
+                <div class="dots-ratio" id="dots-ratio"></div>
+                <div class="sa2-legend-caption" id="dots-legend-caption"></div>
+            </div>
+        </div>
+
+        <div id="configure-control">
+            <p class="freq-label">Configure</p>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" id="sa2-hover-toggle-input" checked>
+                <span>Show hover details</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" id="zoom-on-click-toggle-input" checked>
+                <span>Zoom in on click</span>
+            </label>
+        </div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+    <script src="app.js"></script>
+
+</body>
+
+</html>
