@@ -11,8 +11,12 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <!-- Only 'Inter' is actually referenced anywhere in this file's CSS (Source Serif 4 /
+         JetBrains Mono / Manrope are used but were never loaded, so they were already silently
+         falling back to system fonts). Barlow Condensed and IBM Plex Mono were being downloaded
+         for nothing — dropped to save an extra font request and some render-blocking time. -->
     <link
-        href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@500;600;700&family=Inter:wght@400;500;600&family=IBM+Plex+Mono:wght@500&display=swap"
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
         rel="stylesheet">
 
     <style>
@@ -501,8 +505,6 @@
             top: 16px;
             left: 16px;
             width: 238px;
-            max-height: calc(100vh - 32px);
-            overflow-y: auto;
             background: var(--ink);
             border: 1px solid var(--hairline);
             border-radius: 14px;
@@ -511,36 +513,16 @@
             z-index: 1000;
         }
 
-        #freq-control::-webkit-scrollbar {
-            width: 8px;
-        }
-
-        #freq-control::-webkit-scrollbar-thumb {
-            background: var(--hairline);
-            border-radius: 8px;
-        }
-
         .freq-control-head {
             display: flex;
             align-items: flex-start;
             justify-content: space-between;
             gap: 8px;
-            padding-bottom: 12px;
-            margin-bottom: 6px;
-            border-bottom: 1px solid var(--hairline);
         }
 
         .freq-control-head .freq-label {
             margin: 0;
             padding-top: 4px;
-        }
-
-        .freq-control-head .settings-title {
-            color: #fff;
-            font-size: 16px;
-            font-weight: 700;
-            letter-spacing: 0.01em;
-            text-transform: none;
         }
 
         .freq-control-head .detail-close-btn {
@@ -553,7 +535,7 @@
         .settings-mini {
             position: absolute;
             top: 16px;
-            left: 16px;
+            right: 16px;
             width: 176px;
             background: var(--ink);
             border: 1px solid var(--hairline);
@@ -854,17 +836,6 @@
             padding: 8px 10px !important;
             font-family: 'Manrope', sans-serif !important;
             box-shadow: 0 12px 30px -10px rgba(10, 12, 18, 0.6) !important;
-            max-height: calc(100vh - 32px);
-            overflow-y: auto;
-        }
-
-        .sa2-tooltip::-webkit-scrollbar {
-            width: 6px;
-        }
-
-        .sa2-tooltip::-webkit-scrollbar-thumb {
-            background: var(--hairline);
-            border-radius: 6px;
         }
 
         .sa2-tooltip::before {
@@ -932,17 +903,6 @@
         .tt-picker-close:hover {
             color: var(--text);
             background: var(--ink-elevated-2);
-        }
-
-        .tt-multi-combined {
-            font-size: 11.5px;
-            color: var(--text-muted);
-            margin: -2px 0 8px;
-        }
-
-        .tt-multi-combined strong {
-            color: var(--text);
-            font-weight: 500;
         }
 
         .tt-multi-list {
@@ -1115,7 +1075,7 @@
 
     <div id="freq-control">
         <div class="freq-control-head">
-            <p class="freq-label settings-title">Map settings</p>
+            <p class="freq-label">Map settings</p>
             <button type="button" class="detail-close-btn" id="settings-close-btn"
                 aria-label="Collapse settings panel">×</button>
         </div>
@@ -1337,29 +1297,6 @@
                 return byType ? byType[props.short_name] : undefined;
             }
 
-            // Combines several routes' independent average waits into one "how often does *a*
-            // service turn up" figure for a shared section of road. Treating each route as its own
-            // roughly-regular (Poisson-like) arrival process, the combined arrival RATE is just the
-            // sum of the individual rates (1/wait), so the combined average wait is the reciprocal
-            // of that sum. This is a better model than a plain average or harmonic mean of the
-            // waits themselves, which would understate how often *something* shows up when several
-            // routes overlap (e.g. two routes every 20 min combine to a service every ~10 min, not
-            // every 20 min).
-            function combinedRouteWait(ids, period) {
-                var totalRate = 0;
-                var haveData = 0;
-                ids.forEach(function (id) {
-                    var props = routesById[id].properties;
-                    var val = periodValue(freqEntryForRoute(props), period);
-                    if (val !== null && val !== undefined && val > 0) {
-                        totalRate += 1 / val;
-                        haveData++;
-                    }
-                });
-                if (haveData < 2 || totalRate <= 0) return null;
-                return 1 / totalRate;
-            }
-
             // Colour comes from the LINE COLOUR setting: either the GTFS default (Off) or the
             // frequency bucket for the selected day/time period.
             function colorForRoute(props) {
@@ -1432,7 +1369,6 @@
                 });
                 order.forEach(function (id) {
                     if (layersById[id]) layersById[id].bringToFront();
-                    if (hitLayersById[id]) hitLayersById[id].bringToFront();
                 });
             }
 
@@ -1444,17 +1380,14 @@
                 Object.keys(layersById).forEach(function (id) {
                     var layer = layersById[id];
                     var densityLayer = densityLayersById[id];
-                    var hitLayer = hitLayersById[id];
                     var props = routesById[id].properties;
                     var shouldBeVisible = isRouteBucketVisible(props);
                     if (shouldBeVisible) {
                         if (densityLayer && !map.hasLayer(densityLayer)) densityLayer.addTo(map);
                         if (!map.hasLayer(layer)) layer.addTo(map);
-                        if (hitLayer && !map.hasLayer(hitLayer)) hitLayer.addTo(map);
                     } else {
                         if (map.hasLayer(layer)) map.removeLayer(layer);
                         if (densityLayer && map.hasLayer(densityLayer)) map.removeLayer(densityLayer);
-                        if (hitLayer && map.hasLayer(hitLayer)) map.removeLayer(hitLayer);
                     }
                 });
                 if (activeId && !isRouteBucketVisible(routesById[activeId].properties)) {
@@ -1522,35 +1455,11 @@
 
             var layersById = {};
             var densityLayersById = {};
-            var hitLayersById = {};
             var routesById = {};
             var listRowsById = {};
             var activeId = null;
             var zoomOnClickEnabled = true;
             var fullBounds = null;
-
-            // A single route number (e.g. "753") is often split across several route_id shapes —
-            // different directions/branches/patterns — each drawn as its own layer. These maps let
-            // us treat all of those shapes as one logical route: selecting/hovering/previewing any
-            // one of them highlights, zooms to, and lists them all together.
-            var routeGroupKeyById = {};
-            var routeGroupIdsByKey = {};
-
-            // Normalized to alphanumerics only (lowercased) since GTFS route_short_name values can
-            // carry stray/invisible characters that differ between a route's direction/pattern
-            // variants, which would otherwise defeat a naive group-by-number.
-            function normalizeShortName(name) {
-                return String(name).toLowerCase().replace(/[^a-z0-9]/g, '');
-            }
-
-            function routeGroupKey(props) {
-                return props.route_type + '|' + normalizeShortName(props.short_name);
-            }
-
-            function idsInGroup(id) {
-                var key = routeGroupKeyById[id];
-                return (key && routeGroupIdsByKey[key]) || [id];
-            }
 
             function leadingNumber(name) {
                 var m = /^(\d+)/.exec(name);
@@ -1590,12 +1499,9 @@
             }
 
             function dimAllExcept(id) {
-                var group = idsInGroup(id);
-                var groupSet = {};
-                group.forEach(function (g) { groupSet[g] = true; });
                 Object.keys(layersById).forEach(function (k) {
                     var layer = layersById[k];
-                    if (groupSet[k]) {
+                    if (k === id) {
                         var fs = freqStyleForRoute(routesById[k].properties);
                         layer.setStyle({ weight: Math.max(fs.weight, 5), opacity: 1, dashArray: null });
                         layer.bringToFront();
@@ -1631,7 +1537,7 @@
                     matchedIds.push(id);
 
                     var row = document.createElement('div');
-                    row.className = 'row' + (activeId && idsInGroup(activeId).indexOf(id) !== -1 ? ' active' : '');
+                    row.className = 'row' + (id === activeId ? ' active' : '');
                     row.dataset.id = id;
 
                     var badge = document.createElement('div');
@@ -1667,7 +1573,7 @@
                 window.__filterActive = !!q;
                 order.forEach(function (id) {
                     var layer = layersById[id];
-                    if (activeId && idsInGroup(activeId).indexOf(id) !== -1) return;
+                    if (id === activeId) return;
                     if (!isRouteBucketVisible(routesById[id].properties)) {
                         if (map.hasLayer(layer)) map.removeLayer(layer);
                         return;
@@ -1686,28 +1592,24 @@
 
             function previewRoute(id) {
                 if (id === activeId) return;
-                idsInGroup(id).forEach(function (gid) {
-                    if (!layersById[gid]) return;
-                    var fs = freqStyleForRoute(routesById[gid].properties);
-                    layersById[gid].setStyle({ weight: Math.max(fs.weight + 1.5, 4.5), opacity: 1, dashArray: null });
-                    layersById[gid].bringToFront();
-                });
+                var fs = freqStyleForRoute(routesById[id].properties);
+                if (activeId) {
+                    layersById[id].setStyle({ weight: Math.max(fs.weight + 1.5, 4.5), opacity: 1, dashArray: null });
+                } else {
+                    layersById[id].setStyle({ weight: Math.max(fs.weight + 1.5, 4.5), opacity: 1, dashArray: null });
+                }
+                layersById[id].bringToFront();
             }
             function unpreviewRoute(id) {
                 if (id === activeId) return;
                 if (activeId) {
-                    idsInGroup(id).forEach(function (gid) {
-                        if (layersById[gid]) layersById[gid].setStyle({ weight: 2, opacity: 0.12, dashArray: null });
-                    });
+                    layersById[id].setStyle({ weight: 2, opacity: 0.12, dashArray: null });
                     return;
                 }
                 var q = searchEl.value.trim();
                 if (!q) {
-                    idsInGroup(id).forEach(function (gid) {
-                        if (!layersById[gid]) return;
-                        var fs = freqStyleForRoute(routesById[gid].properties);
-                        layersById[gid].setStyle({ weight: fs.weight, opacity: fs.opacity, dashArray: fs.dashArray });
-                    });
+                    var fs = freqStyleForRoute(routesById[id].properties);
+                    layersById[id].setStyle({ weight: fs.weight, opacity: fs.opacity, dashArray: fs.dashArray });
                 } else {
                     renderList(q);
                 }
@@ -1724,11 +1626,7 @@
                 dimAllExcept(id);
 
                 if (fly !== false && zoomOnClickEnabled) {
-                    var groupBounds = L.latLngBounds([]);
-                    idsInGroup(id).forEach(function (gid) {
-                        if (layersById[gid]) groupBounds.extend(layersById[gid].getBounds());
-                    });
-                    map.flyToBounds(groupBounds.isValid() ? groupBounds : layersById[id].getBounds(), { paddingTopRight: [panelPad(), 40], paddingBottomLeft: [40, 40], duration: 0.6 });
+                    map.flyToBounds(layersById[id].getBounds(), { paddingTopRight: [panelPad(), 40], paddingBottomLeft: [40, 40], duration: 0.6 });
                 }
 
                 detailEl.style.display = 'block';
@@ -1856,23 +1754,17 @@
                     '<div><strong>Dots</strong> ' + escapeHtmlGlobal(dotsLabel) + '</div>';
             }
 
-            // The mini panel now lives in the same corner as the full settings panel (top-left),
-            // and the route/SA2 detail panel (#panel) lives on the right, so on desktop the two
-            // never overlap and no dynamic repositioning is needed. On mobile both the detail
-            // panel and the settings panel are pinned to the bottom of the screen instead (see
-            // the max-width:680px media query), so if the detail panel is open we nudge the mini
-            // settings summary to sit just above it so they don't collide.
+            // The mini panel sits top-right, same corner as the route detail/search panel (#panel),
+            // which only appears once a route or SA2 is selected. If that panel is visible, nudge
+            // the mini panel down below it so the two never overlap.
             function positionMiniPanel() {
                 if (!settingsMiniEl || settingsMiniEl.style.display === 'none') return;
-                var isNarrow = window.innerWidth <= 680;
                 var panelEl = document.getElementById('panel');
-                if (isNarrow && panelEl && getComputedStyle(panelEl).display !== 'none') {
+                if (panelEl && getComputedStyle(panelEl).display !== 'none') {
                     var rect = panelEl.getBoundingClientRect();
-                    settingsMiniEl.style.top = 'auto';
-                    settingsMiniEl.style.bottom = (window.innerHeight - rect.top + 12) + 'px';
+                    settingsMiniEl.style.top = (rect.bottom + 12) + 'px';
                 } else {
-                    settingsMiniEl.style.top = '';
-                    settingsMiniEl.style.bottom = '';
+                    settingsMiniEl.style.top = '16px';
                 }
             }
 
@@ -1897,25 +1789,6 @@
                 }
             });
             window.addEventListener('resize', positionMiniPanel);
-
-            // The route/SA2 hover tooltips are driven by mousemove hit-testing against the map
-            // canvas. If the cursor jumps straight from the map onto one of these overlapping,
-            // solid UI panels (rather than drifting off the edge of the map itself), the canvas
-            // never gets a final mousemove telling it the cursor left — so the last hover tooltip
-            // and highlight can get stuck. Explicitly clear hover state the moment the cursor
-            // enters any of these panels.
-            function clearAllMapHoverFeedback() {
-                // PREVENT CLEARING IF THE PICKER IS PINNED OPEN
-                if (pickerOpenIds) return; 
-
-                clearRouteHoverState();
-                if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
-                    sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
-                }
-                hoveredSa2Code = null;
-                hideSa2Tooltip();
-                if (map && map.getContainer) map.getContainer().style.cursor = '';
-            }
 
             var freqSelectEl = document.getElementById('freq-select');
             freqSelectEl.value = currentPeriod;
@@ -1982,11 +1855,9 @@
             // routes whenever the (fast, built-in) hit test tells us the cursor/tap is over *a*
             // route, and if it finds more than one, we show a list so the user can choose.
             var routeBoundsById = {}; // route_id -> L.LatLngBounds, precomputed once per route
-            var ROUTE_HIT_TOLERANCE_PX = 9; // matches half the hitLayer's 18px weight
+            var ROUTE_HIT_TOLERANCE_PX = 9; // on-screen px tolerance for the manual line hit test
             var currentHoverIds = null; // ids currently previewed/highlighted from hover (1 or more)
             var pickerOpenIds = null; // non-null while the click-to-pick popup is pinned open
-            var routeHoverRafScheduled = false;
-            var pendingRouteHoverEvent = null;
 
             var SA2_COLOR_STOPS = {
                 access: ['#c0392b', '#e67e22', '#f1c40f', '#7dbb54', '#1a8a4a'],   // red -> amber -> yellow -> green
@@ -2621,9 +2492,8 @@
                 var pt = map.latLngToLayerPoint(latlng);
                 var tol = ROUTE_HIT_TOLERANCE_PX;
                 var matches = [];
-                Object.keys(hitLayersById).forEach(function (id) {
-                    var hitLayer = hitLayersById[id];
-                    if (!hitLayer || !map.hasLayer(hitLayer)) return;
+                Object.keys(layersById).forEach(function (id) {
+                    if (!map.hasLayer(layersById[id])) return;
                     var bounds = routeBoundsById[id];
                     if (!bounds) return;
                     var sw = map.latLngToLayerPoint(bounds.getSouthWest());
@@ -2642,13 +2512,17 @@
                 // A single route number (e.g. "753") is often split across several route_id shapes
                 // — different directions/branches/patterns — which can all pass through the same
                 // point. Those aren't meaningfully different choices for the user, so keep only the
-                // first (by the sort above) route_id per unique route number + mode (i.e. per group).
-                var seenGroups = {};
+                // first (by the sort above) route_id per unique route number + mode.
+                var seenNumbers = {};
                 var deduped = [];
                 matches.forEach(function (id) {
-                    var key = routeGroupKeyById[id] || routeGroupKey(routesById[id].properties);
-                    if (seenGroups[key]) return;
-                    seenGroups[key] = true;
+                    var props = routesById[id].properties;
+                    // Normalized to alphanumerics only (lowercased) since GTFS route_short_name
+                    // values can carry stray/invisible characters that differ between a route's
+                    // direction/pattern variants, which would otherwise defeat a naive dedup.
+                    var key = String(props.short_name).toLowerCase().replace(/[^a-z0-9]/g, '');
+                    if (seenNumbers[key]) return;
+                    seenNumbers[key] = true;
                     deduped.push(id);
                 });
                 return deduped;
@@ -2709,20 +2583,12 @@
                 }
                 el.appendChild(headerRow);
 
-                var period = effectiveFreqPeriod();
-                var combinedWait = combinedRouteWait(ids, period);
-                if (combinedWait !== null) {
-                    var combinedEl = document.createElement('div');
-                    combinedEl.className = 'tt-multi-combined';
-                    combinedEl.innerHTML = 'Services approx. every <strong>' + Math.round(combinedWait) + ' min</strong>';
-                    el.appendChild(combinedEl);
-                }
-
                 var list = document.createElement('div');
                 list.className = 'tt-multi-list';
                 ids.forEach(function (id) {
                     var props = routesById[id].properties;
                     var freqEntry = freqEntryForRoute(props);
+                    var period = effectiveFreqPeriod();
                     var val = periodValue(freqEntry, period);
                     var row = document.createElement('div');
                     row.className = 'tt-row' + (pinned ? ' tt-row-pick' : '');
@@ -3043,14 +2909,22 @@
                         return;
                     }
 
-                    if (routeHoverId) {
-                        // A route is being hovered — only the route should light up, so suppress SA2 hover feedback.
-                        if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
-                            sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                    // Routes sit visually above the SA2 choropleth, so they get first refusal on
+                    // every hover: if the cursor is over any visible route, that wins and SA2 hover
+                    // feedback is suppressed. This single check (plus the click check below) is the
+                    // only hit-testing this map does for routes — no separate per-route layers needed.
+                    if (!pickerOpenIds) {
+                        var routeCandidates = candidateRoutesAt(latlng);
+                        if (routeCandidates.length) {
+                            setRouteHoverState(routeCandidates, clientX, clientY);
+                            if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                                sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                            }
+                            hoveredSa2Code = null;
+                            hideSa2Tooltip();
+                            return;
                         }
-                        hoveredSa2Code = null;
-                        hideSa2Tooltip();
-                        return;
+                        if (routeHoverId) clearRouteHoverState();
                     }
 
                     var code = findSa2AtLatLng(latlng);
@@ -3091,22 +2965,27 @@
                 });
 
                 map.on('mouseout', function () {
-                    clearRouteHoverState();
                     if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
                         sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
                     }
                     hoveredSa2Code = null;
                     hideSa2Tooltip();
+                    if (routeHoverId && !pickerOpenIds) clearRouteHoverState();
                     mapContainer.style.cursor = '';
                 });
 
                 map.on('click', function (e) {
-                    // A route hit-layer already handled this exact click (selecting a route or
-                    // opening the multi-route picker) — Leaflet still bubbles the same click to
-                    // the map afterwards, so without this check we'd immediately re-close the
-                    // picker we just opened, or select the SA2 underneath the route.
-                    if (e.originalEvent && e.originalEvent._routeClickHandled) return;
                     if (pickerOpenIds) { closePicker(); return; }
+
+                    var routeCandidates = candidateRoutesAt(e.latlng);
+                    if (routeCandidates.length > 1) {
+                        openPicker(routeCandidates, e.originalEvent.clientX, e.originalEvent.clientY);
+                        return;
+                    } else if (routeCandidates.length === 1) {
+                        selectRoute(routeCandidates[0], true);
+                        return;
+                    }
+
                     var code = findSa2AtLatLng(e.latlng);
                     if (code) {
                         hideSa2Tooltip();
@@ -3217,83 +3096,24 @@
                         routesById[f.properties.route_id] = f;
                     });
 
-                    Object.keys(routesById).forEach(function (id) {
-                        var key = routeGroupKey(routesById[id].properties);
-                        routeGroupKeyById[id] = key;
-                        if (!routeGroupIdsByKey[key]) routeGroupIdsByKey[key] = [];
-                        routeGroupIdsByKey[key].push(id);
+                    // A single shared GeoJSON layer for the decorative density "halo" behind every
+                    // route, instead of one Leaflet layer per route — same pixels on screen, far
+                    // fewer layer objects for Leaflet to track and reposition on every pan/zoom.
+                    var densityLayer = L.geoJSON(fc, {
+                        pane: 'densityPane',
+                        style: densityStyle,
+                        interactive: false
+                    }).addTo(map);
+                    densityLayer.eachLayer(function (layer) {
+                        densityLayersById[layer.feature.properties.route_id] = layer;
                     });
 
                     var geoLayer = L.geoJSON(fc, {
                         style: function (f) { return baseStyle(f.properties); },
+                        interactive: false, // hit-testing is handled once, globally — see candidateRoutesAt
                         onEachFeature: function (f, layer) {
-                            densityLayersById[f.properties.route_id] = L.geoJSON(f, {
-                                pane: 'densityPane',
-                                style: densityStyle,
-                                interactive: false
-                            }).addTo(map);
                             layersById[f.properties.route_id] = layer;
-                            layer.options.interactive = false;
-
-                            // Invisible, much-wider line stacked on top of the visible route so the
-                            // clickable/hoverable area is generous even for thin, low-frequency lines.
-                            // Leaflet's canvas hit-testing uses the layer's own weight for tolerance
-                            // regardless of its (zero) opacity, so this doesn't change how anything looks.
-                            var hitLayer = L.geoJSON(f, {
-                                style: function () {
-                                    return {
-                                        color: '#000',
-                                        weight: 18,
-                                        opacity: 0,
-                                        lineCap: 'round',
-                                        lineJoin: 'round',
-                                        renderer: canvasRenderer
-                                    };
-                                }
-                            }).addTo(map);
-                            hitLayersById[f.properties.route_id] = hitLayer;
-                            routeBoundsById[f.properties.route_id] = hitLayer.getBounds();
-
-                            // Clicking/hovering this route's hit area finds ALL visible routes that pass
-                            // through this exact point (not just this one) — see candidateRoutesAt above.
-                            // That's what makes a high-frequency route fully covered by thinner, lower-
-                            // frequency routes still selectable: it shows up as one of the candidates.
-                            hitLayer.on('click', function (e) {
-                                L.DomEvent.stopPropagation(e);
-                                // Leaflet 1.x always ALSO fires this same click on the map itself
-                                // afterwards (stopPropagation on the layer no longer suppresses that,
-                                // unlike pre-1.0 Leaflet — see Leaflet/Leaflet#3756/#3307). Without this
-                                // flag, map.on('click') runs right after us and either closes the picker
-                                // we just opened or selects the SA2 underneath, undoing the route pick.
-                                if (e.originalEvent) e.originalEvent._routeClickHandled = true;
-                                if (pickerOpenIds) { closePicker(); return; }
-                                var candidates = candidateRoutesAt(e.latlng);
-                                if (candidates.length > 1) {
-                                    openPicker(candidates, e.originalEvent.clientX, e.originalEvent.clientY);
-                                } else {
-                                    selectRoute(candidates[0] || f.properties.route_id, true);
-                                }
-                            });
-                            hitLayer.on('mouseover', function (e) {
-                                if (!hoverEffectsEnabled || pickerOpenIds) return;
-                                setRouteHoverState(candidateRoutesAt(e.latlng), e.originalEvent.clientX, e.originalEvent.clientY);
-                            });
-                            hitLayer.on('mousemove', function (e) {
-                                if (!hoverEffectsEnabled || pickerOpenIds) return;
-                                pendingRouteHoverEvent = e;
-                                if (routeHoverRafScheduled) return;
-                                routeHoverRafScheduled = true;
-                                requestAnimationFrame(function () {
-                                    routeHoverRafScheduled = false;
-                                    if (!pendingRouteHoverEvent || pickerOpenIds) return;
-                                    var ev = pendingRouteHoverEvent;
-                                    setRouteHoverState(candidateRoutesAt(ev.latlng), ev.originalEvent.clientX, ev.originalEvent.clientY);
-                                });
-                            });
-                            hitLayer.on('mouseout', function () {
-                                if (pickerOpenIds) return;
-                                clearRouteHoverState();
-                            });
+                            routeBoundsById[f.properties.route_id] = layer.getBounds();
                         }
                     }).addTo(map);
 
