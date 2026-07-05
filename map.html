@@ -1195,8 +1195,6 @@
             });
 
             var canvasRenderer = L.canvas({ padding: 0.5 });
-            map.createPane('densityPane');
-            map.getPane('densityPane').style.zIndex = 300;
 
             // SA2 choropleth sits above the basemap but below the route lines/halos,
             // so it reads as a background layer.
@@ -1379,15 +1377,12 @@
                 clearRouteHoverState();
                 Object.keys(layersById).forEach(function (id) {
                     var layer = layersById[id];
-                    var densityLayer = densityLayersById[id];
                     var props = routesById[id].properties;
                     var shouldBeVisible = isRouteBucketVisible(props);
                     if (shouldBeVisible) {
-                        if (densityLayer && !map.hasLayer(densityLayer)) densityLayer.addTo(map);
                         if (!map.hasLayer(layer)) layer.addTo(map);
                     } else {
                         if (map.hasLayer(layer)) map.removeLayer(layer);
-                        if (densityLayer && map.hasLayer(densityLayer)) map.removeLayer(densityLayer);
                     }
                 });
                 if (activeId && !isRouteBucketVisible(routesById[activeId].properties)) {
@@ -1454,7 +1449,6 @@
             var countEl = document.getElementById('route-count');
 
             var layersById = {};
-            var densityLayersById = {};
             var routesById = {};
             var listRowsById = {};
             var activeId = null;
@@ -1476,18 +1470,6 @@
                     lineCap: 'round',
                     lineJoin: 'round',
                     renderer: canvasRenderer
-                };
-            }
-
-            function densityStyle(props) {
-                return {
-                    color: '#bcc8d7',
-                    weight: 2.2,
-                    opacity: 0.1,
-                    lineCap: 'round',
-                    lineJoin: 'round',
-                    renderer: canvasRenderer,
-                    interactive: false
                 };
             }
 
@@ -2245,7 +2227,7 @@
             }
 
             // ---- Manual hit-testing ----
-            // The route lines and their density-halo layer sit in panes above sa2Pane, and
+            // The route lines sit in a pane above sa2Pane, and
             // their canvas elements cover the whole map regardless of what's drawn, so real
             // Leaflet layer click/mouseover events on the SA2 polygons never fire. We hit-test
             // by hand against the map's own click/mousemove events instead.
@@ -3094,18 +3076,6 @@
 
                     fc.features.forEach(function (f) {
                         routesById[f.properties.route_id] = f;
-                    });
-
-                    // A single shared GeoJSON layer for the decorative density "halo" behind every
-                    // route, instead of one Leaflet layer per route — same pixels on screen, far
-                    // fewer layer objects for Leaflet to track and reposition on every pan/zoom.
-                    var densityLayer = L.geoJSON(fc, {
-                        pane: 'densityPane',
-                        style: densityStyle,
-                        interactive: false
-                    }).addTo(map);
-                    densityLayer.eachLayer(function (layer) {
-                        densityLayersById[layer.feature.properties.route_id] = layer;
                     });
 
                     var geoLayer = L.geoJSON(fc, {
