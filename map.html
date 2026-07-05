@@ -3101,6 +3101,11 @@
                 });
 
                 map.on('click', function (e) {
+                    // A route hit-layer already handled this exact click (selecting a route or
+                    // opening the multi-route picker) — Leaflet still bubbles the same click to
+                    // the map afterwards, so without this check we'd immediately re-close the
+                    // picker we just opened, or select the SA2 underneath the route.
+                    if (e.originalEvent && e.originalEvent._routeClickHandled) return;
                     if (pickerOpenIds) { closePicker(); return; }
                     var code = findSa2AtLatLng(e.latlng);
                     if (code) {
@@ -3255,6 +3260,12 @@
                             // frequency routes still selectable: it shows up as one of the candidates.
                             hitLayer.on('click', function (e) {
                                 L.DomEvent.stopPropagation(e);
+                                // Leaflet 1.x always ALSO fires this same click on the map itself
+                                // afterwards (stopPropagation on the layer no longer suppresses that,
+                                // unlike pre-1.0 Leaflet — see Leaflet/Leaflet#3756/#3307). Without this
+                                // flag, map.on('click') runs right after us and either closes the picker
+                                // we just opened or selects the SA2 underneath, undoing the route pick.
+                                if (e.originalEvent) e.originalEvent._routeClickHandled = true;
                                 if (pickerOpenIds) { closePicker(); return; }
                                 var candidates = candidateRoutesAt(e.latlng);
                                 if (candidates.length > 1) {
