@@ -1,0 +1,2359 @@
+(function () {
+
+            var map = L.map('map', {
+                zoomControl: false,
+                attributionControl: true,
+                preferCanvas: true
+            }).setView([-37.8136, 144.9631], 11);
+
+            L.control.zoom({ position: 'topright' }).addTo(map);
+
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_nolabels/{z}/{x}/{y}{r}.png', {
+                attribution: '',
+                maxZoom: 19,
+                subdomains: 'abcd'
+            }).addTo(map);
+
+            L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager_labels_under/{z}/{x}/{y}{r}.png', {
+                attribution: '',
+                maxZoom: 19,
+                subdomains: 'abcd',
+                pane: 'shadowPane'
+            });
+
+            var canvasRenderer = L.canvas({ padding: 0.5 });
+
+            // SA2 choropleth sits above the basemap but below the route lines/halos,
+            // so it reads as a background layer.
+            map.createPane('sa2Pane');
+            map.getPane('sa2Pane').style.zIndex = 250;
+            var sa2Renderer = L.canvas({ pane: 'sa2Pane', padding: 0.3 });
+
+            // Dots overlay sits above the route lines so the dwelling dots stay visible.
+            map.createPane('dotsPane');
+            map.getPane('dotsPane').style.zIndex = 450;
+            // Dots are purely decorative - they never respond to clicks/hover themselves - but
+            // being on a higher-zIndex pane than the routes means the browser would otherwise
+            // deliver every click/hover on top of a dot to this pane's canvas first, silently
+            // swallowing clicks on the route line underneath. Disabling pointer-events on the
+            // whole pane makes it fully click-through, so routes stay clickable everywhere.
+            map.getPane('dotsPane').style.pointerEvents = 'none';
+            var dotsRenderer = L.canvas({ pane: 'dotsPane', padding: 0.3 });
+
+            // Train lines sit above the choropleth but below the bus/tram route lines, since
+            // they're a static grey backdrop rather than an interactive layer.
+            map.createPane('trainPane');
+            map.getPane('trainPane').style.zIndex = 380;
+            map.getPane('trainPane').style.pointerEvents = 'none';
+            var trainRenderer = L.canvas({ pane: 'trainPane', padding: 0.3 });
+
+            // ---- Frequency data ----
+            var FREQ_URL = 'https://cdn.jsdelivr.net/gh/adambain014/FrequencyFinder@main/route_jsons/summary.json';
+            // freqById is namespaced by route_type ('bus' / 'tram') then route_number, since bus and
+            // tram routes can share the same short_name (e.g. bus 6 vs tram 6) and the source data
+            // is disambiguated by its own "mode_type" field (3 = tram, 4 = bus).
+            var freqById = { bus: {}, tram: {} };
+            var MODE_TYPE_TO_ROUTE_TYPE = { '3': 'tram', '4': 'bus' };
+            // currentPeriod drives LINE COLOUR: one of the 5 day/time keys, or 'off' (GTFS default colour).
+            var currentPeriod = 'weekday_midday';
+            // currentWidthMode drives LINE WIDTH: 'off' | 'mode' | 'frequency' | 'mode_frequency'.
+            var currentWidthMode = 'frequency';
+            var BASE_LINE_WIDTH = 3.2;
+            var TRAM_MODE_MULTIPLIER = 2;
+            var TRAIN_MODE_MULTIPLIER = 4; // train lines render 4x a bus's base width (= 2x a tram's)
+            var WIDTH_MODE_LABELS = { off: 'Off', mode: 'Mode', frequency: 'Frequency', mode_frequency: 'Mode + Frequency' };
+
+            // When LINE COLOUR is 'off' there's no period to derive frequency buckets/widths from,
+            // so those calculations fall back to weekday AM peak.
+            function effectiveFreqPeriod() {
+                return currentPeriod === 'off' ? 'weekday_am_peak' : currentPeriod;
+            }
+
+            // ---- Route type visibility (Bus / Tram checkboxes) ----
+            var routeTypeVisibility = { bus: true, tram: true };
+
+            var PERIODS = {
+                weekday_am_peak: { label: 'Weekday AM Peak' },
+                weekday_midday: { label: 'Weekday Midday' },
+                weekday_offpeak: { label: 'Weekday Evening' },
+                saturday_midday: { label: 'Saturday Midday' },
+                sunday_midday: { label: 'Sunday Midday' }
+            };
+
+            // Bucketed line-weight scale: lower average wait (more frequent) = thicker line.
+            var FREQ_BUCKETS = [
+                { key: 'dark-red', max: 10, weight: 7.5, opacity: 0.92, color: '#b22323', label: '10 min or less' },
+                { key: 'red', max: 15, weight: 6, opacity: 0.9, color: '#e74c3c', label: '15 minutes' },
+                { key: 'purple', max: 22, weight: 4.6, opacity: 0.88, color: '#6e3ea8', label: '20 minutes' },
+                { key: 'blue', max: 33, weight: 3.2, opacity: 0.85, color: '#0f84a8', label: '30 minutes' },
+                { key: 'teal', max: 66, weight: 2.1, opacity: 0.8, color: '#4ca3a3', label: '40-60 minutes' },
+                { key: 'brown', max: Infinity, weight: 1.3, opacity: 0.62, color: '#95783b', label: 'Limited Service' }
+            ];
+            var bucketVisibility = {};
+            FREQ_BUCKETS.forEach(function (bucket) { bucketVisibility[bucket.key] = true; });
+
+            function freqBucket(min) {
+                for (var i = 0; i < FREQ_BUCKETS.length; i++) { if (min === null || min === undefined || isNaN(min) ? FREQ_BUCKETS[i].key === 'brown' : min <= FREQ_BUCKETS[i].max) return FREQ_BUCKETS[i]; }
+                return FREQ_BUCKETS[FREQ_BUCKETS.length - 1];
+            }
+
+            // Extracts the minutes-average-wait value for a given period from a route's summary entry.
+            function periodValue(entry, period) {
+                if (!entry) return null;
+                var freqSummary = entry.frequency_summary || [];
+                var byDay = {};
+                freqSummary.forEach(function (row) { byDay[row.day] = row; });
+                var peak = (entry.peak_medians && entry.peak_medians[0]) || {};
+
+                switch (period) {
+                    case 'weekday_am_peak':
+                        return numOrNull(peak['Median AM Peak Wait']);
+                    case 'weekday_midday':
+                        return byDay.Monday ? numOrNull(byDay.Monday.daytime) : null;
+                    case 'weekday_offpeak':
+                        return byDay.Monday ? numOrNull(byDay.Monday.evening) : null;
+                    case 'saturday_midday':
+                        return byDay.Saturday ? numOrNull(byDay.Saturday.daytime) : null;
+                    case 'sunday_midday':
+                        return byDay.Sunday ? numOrNull(byDay.Sunday.daytime) : null;
+                    default:
+                        return null;
+                }
+            }
+
+            function numOrNull(v) {
+                return (typeof v === 'number' && !isNaN(v)) ? v : null;
+            }
+
+            function freqEntryForRoute(props) {
+                var byType = freqById[props.route_type];
+                return byType ? byType[props.short_name] : undefined;
+            }
+
+            // Colour comes from the LINE COLOUR setting: either the GTFS default (Off) or the
+            // frequency bucket for the selected day/time period.
+            function colorForRoute(props) {
+                if (currentPeriod === 'off') {
+                    return { color: props.color || '#333', opacity: 0.85, dashArray: null };
+                }
+                var entry = freqEntryForRoute(props);
+                var val = periodValue(entry, currentPeriod);
+                var bucket = freqBucket(val);
+                return { color: bucket.color || props.color || '#333', opacity: bucket.opacity, dashArray: bucket.dash || null };
+            }
+
+            // Width comes from the LINE WIDTH setting.
+            function widthForRoute(props) {
+                var entry = freqEntryForRoute(props);
+                switch (currentWidthMode) {
+                    case 'mode':
+                        return props.route_type === 'tram' ? BASE_LINE_WIDTH * TRAM_MODE_MULTIPLIER : BASE_LINE_WIDTH;
+                    case 'frequency': {
+                        var val = periodValue(entry, effectiveFreqPeriod());
+                        return freqBucket(val).weight;
+                    }
+                    case 'mode_frequency': {
+                        // Trams get treated as running at double the frequency of an equivalent bus
+                        // (halving the effective wait) before bucketing, so e.g. a 20-min tram lands
+                        // in the same width bucket as a 10-min bus.
+                        var val2 = periodValue(entry, effectiveFreqPeriod());
+                        if (props.route_type === 'tram' && val2 !== null && val2 !== undefined) {
+                            val2 = val2 / TRAM_MODE_MULTIPLIER;
+                        }
+                        return freqBucket(val2).weight;
+                    }
+                    case 'off':
+                    default:
+                        return BASE_LINE_WIDTH;
+                }
+            }
+
+            function freqStyleForRoute(props) {
+                var colorInfo = colorForRoute(props);
+                return {
+                    weight: widthForRoute(props),
+                    opacity: colorInfo.opacity,
+                    color: colorInfo.color,
+                    dashArray: colorInfo.dashArray
+                };
+            }
+
+            function isRouteBucketVisible(props) {
+                if (!routeTypeVisibility[props.route_type]) return false;
+                var entry = freqEntryForRoute(props);
+                var val = periodValue(entry, effectiveFreqPeriod());
+                if (val === null || val === undefined || val === 0) return false;
+                var bucket = freqBucket(val);
+                return !!bucketVisibility[bucket.key];
+            }
+
+            // Re-stacks route lines on the shared canvas so that lower-frequency (longer wait,
+            // thinner/lighter) routes are drawn last and sit on top of higher-frequency (thicker,
+            // more opaque) routes wherever they overlap — otherwise thin infrequent routes can get
+            // visually swallowed by the bolder lines of a frequent route running alongside them.
+            function restackRoutesByFrequency() {
+                var order = Object.keys(layersById).slice().sort(function (a, b) {
+                    var period = effectiveFreqPeriod();
+                    var va = periodValue(freqEntryForRoute(routesById[a].properties), period);
+                    var vb = periodValue(freqEntryForRoute(routesById[b].properties), period);
+                    if (va === null || va === undefined || isNaN(va)) va = Infinity;
+                    if (vb === null || vb === undefined || isNaN(vb)) vb = Infinity;
+                    return va - vb; // ascending: most-frequent (shortest wait) first, so it's drawn/stacked first
+                });
+                order.forEach(function (id) {
+                    if (layersById[id]) layersById[id].bringToFront();
+                });
+            }
+
+            function updateRouteVisibility() {
+                // Visibility is about to change, which can invalidate any in-progress hover/picker
+                // state (a route referenced there might be about to disappear) — reset up front.
+                closePicker();
+                clearRouteHoverState();
+                Object.keys(layersById).forEach(function (id) {
+                    var layer = layersById[id];
+                    var props = routesById[id].properties;
+                    var shouldBeVisible = isRouteBucketVisible(props);
+                    if (shouldBeVisible) {
+                        if (!map.hasLayer(layer)) layer.addTo(map);
+                    } else {
+                        if (map.hasLayer(layer)) map.removeLayer(layer);
+                    }
+                });
+                if (activeId && !isRouteBucketVisible(routesById[activeId].properties)) {
+                    clearSelection();
+                }
+            }
+
+            function renderLegend() {
+                var el = document.getElementById('freq-legend');
+                if (!el) return;
+                var rows = FREQ_BUCKETS;
+                el.innerHTML = rows.map(function (b) {
+                    var w = Math.max(2, Math.min(6, b.weight));
+                    var dashClass = b.dash ? 'freq-swatch dashed' : 'freq-swatch';
+                    var color = b.color || '#9AA3B8';
+                    var checkboxHtml = b.key ?
+                        '<label class="sa2-hover-toggle freq-legend-toggle">' +
+                        '<input type="checkbox" class="freq-category-toggle" data-key="' + escapeHtmlGlobal(b.key) + '"' + (bucketVisibility[b.key] ? ' checked' : '') + ' />' +
+                        '<span class="freq-legend-text">' + escapeHtmlGlobal(b.label) + '</span>' +
+                        '</label>' :
+                        '<span class="freq-legend-text">' + escapeHtmlGlobal(b.label) + '</span>';
+                    return '<div class="freq-legend-row">' +
+                        '<span class="' + dashClass + '" style="border-top-width:' + w + 'px;border-top-color:' + color + ';"></span>' +
+                        checkboxHtml +
+                        '</div>';
+                }).join('');
+
+                document.querySelectorAll('.freq-category-toggle').forEach(function (input) {
+                    input.addEventListener('change', function () {
+                        bucketVisibility[this.dataset.key] = this.checked;
+                        updateRouteVisibility();
+                        renderSettingsSummary();
+                    });
+                });
+            }
+
+            function escapeHtmlGlobal(s) {
+                return String(s).replace(/[&<>"']/g, function (c) {
+                    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+                });
+            }
+
+            // Converts GTFS-style minutes-since-midnight (can exceed 1440) into a 12-hour clock string.
+            function minutesToClock(mins) {
+                if (mins === null || mins === undefined || isNaN(mins)) return '—';
+                var wrapped = ((mins % 1440) + 1440) % 1440;
+                var nextDay = mins >= 1440;
+                var h = Math.floor(wrapped / 60);
+                var m = Math.round(wrapped % 60);
+                var period = h >= 12 ? 'PM' : 'AM';
+                var h12 = h % 12; if (h12 === 0) h12 = 12;
+                var mm = (m < 10 ? '0' : '') + m;
+                return h12 + ':' + mm + ' ' + period + (nextDay ? ' (+1)' : '');
+            }
+
+            function fmtFreqValue(min) {
+                if (min === null || min === undefined || isNaN(min)) return 'No service';
+                return 'Every ' + Math.round(min) + ' min';
+            }
+
+            // Combines several routes' average-wait values (minutes) into a single "services
+            // approx. every x minutes" figure using the harmonic mean of their wait times. This
+            // matches the Poisson-superposition intuition: independent, uniformly-random arrivals
+            // combine such that the combined *rate* (1/wait) is the sum of the individual rates,
+            // so the combined average wait is the harmonic mean of the individual waits.
+            function harmonicMeanWait(values) {
+                var valid = values.filter(function (v) { return typeof v === 'number' && !isNaN(v) && v > 0; });
+                if (!valid.length) return null;
+                // Combined rate = sum of individual rates (1/wait); combined wait = 1 / combined rate.
+                var sumRates = valid.reduce(function (acc, v) { return acc + (1 / v); }, 0);
+                if (sumRates <= 0) return null;
+                return 1 / sumRates;
+            }
+
+            // Formats a combined-frequency minutes value. Once services are frequent enough
+            // (<= 2.5 min apart) minutes stop being a meaningful unit, so switch to seconds
+            // rounded to the nearest 10. Returns {prefix, bold} so callers can render the
+            // "x minutes/seconds" portion in bold while the rest stays regular weight.
+            function fmtCombinedFreqValue(min) {
+                if (min === null || min === undefined || isNaN(min)) return null;
+                if (min <= 2.5) {
+                    var secs = Math.round((min * 60) / 10) * 10;
+                    return { prefix: 'Services approx. every ', bold: secs + ' sec' };
+                }
+                return { prefix: 'Services approx. every ', bold: Math.round(min) + ' min' };
+            }
+
+            var listEl = document.getElementById('list');
+            var detailEl = document.getElementById('detail');
+            var searchEl = document.getElementById('search');
+            var countEl = document.getElementById('route-count');
+
+            var layersById = {};
+            var routesById = {};
+            var listRowsById = {};
+            var activeId = null;
+            var activeGroupIds = null; // all route_ids (shapes) belonging to the currently selected route
+            var zoomOnClickEnabled = true;
+            var fullBounds = null;
+
+            function leadingNumber(name) {
+                var m = /^(\d+)/.exec(name);
+                return m ? parseInt(m[0], 10) : 99999;
+            }
+
+            function baseStyle(props) {
+                var fs = freqStyleForRoute(props);
+                return {
+                    color: fs.color || props.color || '#333',
+                    weight: fs.weight,
+                    opacity: fs.opacity,
+                    dashArray: fs.dashArray,
+                    lineCap: 'round',
+                    lineJoin: 'round',
+                    renderer: canvasRenderer
+                };
+            }
+
+            function resetAllStyles() {
+                Object.keys(layersById).forEach(function (id) {
+                    var layer = layersById[id];
+                    layer.setStyle(baseStyle(routesById[id].properties));
+                });
+            }
+
+            function dimAllExcept(ids) {
+                Object.keys(layersById).forEach(function (k) {
+                    var layer = layersById[k];
+                    if (ids.indexOf(k) !== -1) {
+                        var fs = freqStyleForRoute(routesById[k].properties);
+                        layer.setStyle({ weight: Math.max(fs.weight, 5), opacity: 1, dashArray: null });
+                        layer.bringToFront();
+                    } else {
+                        layer.setStyle({ weight: 2, opacity: 0.25 });
+                    }
+                });
+            }
+
+            function fmtInt(n) {
+                return n.toLocaleString('en-AU');
+            }
+
+            function renderList(filterText) {
+                listEl.innerHTML = '';
+                var q = (filterText || '').trim().toLowerCase();
+                var order = Object.keys(routesById).sort(function (a, b) {
+                    var pa = routesById[a].properties, pb = routesById[b].properties;
+                    var na = leadingNumber(pa.short_name), nb = leadingNumber(pb.short_name);
+                    if (na !== nb) return na - nb;
+                    return pa.short_name.localeCompare(pb.short_name);
+                });
+
+                var shown = 0;
+                var matchedIds = [];
+                order.forEach(function (id) {
+                    var props = routesById[id].properties;
+                    if (!isRouteBucketVisible(props)) return;
+                    var hay = (props.short_name + ' ' + props.long_name).toLowerCase();
+                    var match = !q || hay.indexOf(q) !== -1;
+                    if (!match) return;
+                    shown++;
+                    matchedIds.push(id);
+
+                    var row = document.createElement('div');
+                    row.className = 'row' + (isInActiveGroup(id) ? ' active' : '');
+                    row.dataset.id = id;
+
+                    var badge = document.createElement('div');
+                    badge.className = 'badge';
+                    badge.style.background = props.color;
+                    badge.style.color = props.text_color;
+                    badge.textContent = props.short_name;
+
+                    var name = document.createElement('div');
+                    name.className = 'row-name';
+                    name.textContent = props.long_name;
+
+                    row.appendChild(badge);
+                    row.appendChild(name);
+                    row.addEventListener('click', function () { selectRoute(id, true); });
+                    row.addEventListener('mouseenter', function () { previewRoute(id); });
+                    row.addEventListener('mouseleave', function () { unpreviewRoute(id); });
+
+                    listEl.appendChild(row);
+                    listRowsById[id] = row;
+                });
+
+                if (shown === 0) {
+                    var empty = document.createElement('div');
+                    empty.className = 'empty-state';
+                    empty.textContent = 'No routes match “' + filterText + '”.';
+                    listEl.appendChild(empty);
+                }
+
+                countEl.textContent = q ? (shown + ' of ' + order.length) : order.length;
+
+                // dim/undim map lines to match filter
+                window.__filterActive = !!q;
+                order.forEach(function (id) {
+                    var layer = layersById[id];
+                    if (isInActiveGroup(id)) return;
+                    if (!isRouteBucketVisible(routesById[id].properties)) {
+                        if (map.hasLayer(layer)) map.removeLayer(layer);
+                        return;
+                    }
+                    if (!map.hasLayer(layer)) map.addLayer(layer);
+                    var fs = freqStyleForRoute(routesById[id].properties);
+                    if (!q) {
+                        layer.setStyle({ opacity: fs.opacity, weight: fs.weight, dashArray: fs.dashArray });
+                    } else if (matchedIds.indexOf(id) !== -1) {
+                        layer.setStyle({ opacity: Math.min(fs.opacity + 0.1, 1), weight: fs.weight + 0.4, dashArray: fs.dashArray });
+                    } else {
+                        layer.setStyle({ opacity: 0.06, weight: 1.4, dashArray: fs.dashArray });
+                    }
+                });
+            }
+
+            function previewRoute(id) {
+                if (isInActiveGroup(id)) return;
+                routeGroupIds(id).forEach(function (gid) {
+                    if (!layersById[gid]) return;
+                    var fs = freqStyleForRoute(routesById[gid].properties);
+                    layersById[gid].setStyle({ weight: Math.max(fs.weight + 1.5, 4.5), opacity: 1, dashArray: null });
+                    layersById[gid].bringToFront();
+                });
+            }
+            function unpreviewRoute(id) {
+                if (isInActiveGroup(id)) return;
+                if (activeGroupIds) {
+                    routeGroupIds(id).forEach(function (gid) {
+                        if (layersById[gid]) layersById[gid].setStyle({ weight: 2, opacity: 0.25, dashArray: null });
+                    });
+                    return;
+                }
+                var q = searchEl.value.trim();
+                if (!q) {
+                    routeGroupIds(id).forEach(function (gid) {
+                        if (!layersById[gid]) return;
+                        var fs = freqStyleForRoute(routesById[gid].properties);
+                        layersById[gid].setStyle({ weight: fs.weight, opacity: fs.opacity, dashArray: fs.dashArray });
+                    });
+                } else {
+                    renderList(q);
+                }
+            }
+
+            function selectRoute(id, fly) {
+                clearSa2Selection();
+                activeId = id;
+                var groupIds = routeGroupIds(id);
+                activeGroupIds = groupIds;
+                var feature = routesById[id];
+                var props = feature.properties;
+                document.getElementById('panel').style.display = 'flex';
+                positionMiniPanel();
+
+                dimAllExcept(groupIds);
+
+                if (fly !== false && zoomOnClickEnabled) {
+                    var combinedBounds = null;
+                    groupIds.forEach(function (gid) {
+                        if (!layersById[gid]) return;
+                        var b = layersById[gid].getBounds();
+                        combinedBounds = combinedBounds ? combinedBounds.extend(b) : L.latLngBounds(b.getSouthWest(), b.getNorthEast());
+                    });
+                    if (combinedBounds) {
+                        map.flyToBounds(combinedBounds, { paddingTopRight: [panelPad(), 40], paddingBottomLeft: [40, 40], duration: 0.6 });
+                    }
+                }
+
+                detailEl.style.display = 'block';
+
+                var freqEntry = freqEntryForRoute(props);
+                var freqHtml = '<p class="block-label">Frequency</p>';
+                if (freqEntry) {
+                    Object.keys(PERIODS).forEach(function (key) {
+                        var val = periodValue(freqEntry, key);
+                        var bucket = freqBucket(val);
+                        freqHtml += '<div class="freq-row' + (key === effectiveFreqPeriod() ? ' current' : '') + '">' +
+                            '<span class="freq-row-period">' + escapeHtml(PERIODS[key].label) + '</span>' +
+                            '<span class="freq-row-value" style="color:' + bucket.color + '">' + escapeHtml(fmtFreqValue(val)) + '</span>' +
+                            '</div>';
+                    });
+                } else {
+                    freqHtml += '<div class="freq-row"><span class="freq-row-period">No frequency data available for this route.</span></div>';
+                }
+                var freqFinderRouteNum = String(props.short_name).replace(/^0+/, '') || props.short_name;
+                freqHtml += '<a class="freq-finder-link" target="_blank" rel="noopener noreferrer" ' +
+                    'href="https://ptmapmelb.com/frequencyfinder/?route=' + encodeURIComponent(freqFinderRouteNum) + '">' +
+                    '<span class="freq-finder-cta">View Route Info &rarr;</span>' +
+                    '<span class="freq-finder-credit">Data provided via FrequencyFinder</span>' +
+                    '</a>';
+
+                detailEl.innerHTML =
+                    '<div class="detail-head">' +
+                    '<div class="detail-head-top">' +
+                    '<div class="detail-badge" style="background:' + props.color + ';color:' + props.text_color + '">' + escapeHtml(props.short_name) + '</div>' +
+                    '<button class="detail-close-btn" id="back-btn" aria-label="Close route details">×</button>' +
+                    '</div>' +
+                    '<h2 class="detail-title">' + escapeHtml(props.long_name) + '</h2>' +
+                    '</div>' +
+                    '<div class="detail-body">' +
+                    freqHtml +
+                    '</div>';
+
+                document.getElementById('back-btn').addEventListener('click', clearSelection);
+
+                updateUrl(id);
+            }
+
+            function clearSelection() {
+                activeId = null;
+                activeGroupIds = null;
+                resetAllStyles();
+                document.getElementById('panel').style.display = 'none';
+                positionMiniPanel();
+                detailEl.style.display = 'none';
+                detailEl.innerHTML = '';
+                renderList(searchEl.value);
+                updateUrl(null);
+            }
+
+            function escapeHtml(s) {
+                return String(s).replace(/[&<>"']/g, function (c) {
+                    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+                });
+            }
+
+            function panelPad() {
+                return window.innerWidth <= 680 ? 20 : 400;
+            }
+
+            function updateUrl(id) {
+                var url = new URL(window.location);
+                if (id) {
+                    url.searchParams.set('route', routesById[id].properties.short_name);
+                    url.searchParams.delete('sa2');
+                } else {
+                    url.searchParams.delete('route');
+                }
+                window.history.replaceState({}, '', url);
+            }
+
+            function updateSa2Url(code) {
+                var url = new URL(window.location);
+                if (code) {
+                    url.searchParams.set('sa2', code);
+                    url.searchParams.delete('route');
+                } else {
+                    url.searchParams.delete('sa2');
+                }
+                window.history.replaceState({}, '', url);
+            }
+
+            searchEl.addEventListener('input', function () {
+                renderList(searchEl.value);
+            });
+
+            // ---- Collapsed "mini" settings summary panel ----
+            var freqControlEl = document.getElementById('freq-control');
+            var settingsMiniEl = document.getElementById('settings-mini');
+            var settingsCloseBtn = document.getElementById('settings-close-btn');
+            var settingsMiniSummaryEl = document.getElementById('settings-mini-summary');
+
+            function renderSettingsSummary() {
+                if (!settingsMiniSummaryEl) return;
+                var colourLabel = currentPeriod === 'off' ? 'Off' : (PERIODS[currentPeriod] ? PERIODS[currentPeriod].label : currentPeriod);
+                var widthLabel = WIDTH_MODE_LABELS[currentWidthMode] || currentWidthMode;
+                var types = [];
+                if (routeTypeVisibility.bus) types.push('Bus');
+                if (routeTypeVisibility.tram) types.push('Tram');
+                if (trainVisible) types.push('Train');
+
+                var sa2SelectEl = document.getElementById('sa2-select');
+                var sa2Label = (sa2SelectEl && sa2SelectEl.selectedOptions[0]) ? sa2SelectEl.selectedOptions[0].text : 'Off';
+
+                // Build a short "1:N Label" summary for the dots overlay based on which
+                // PT-access checkboxes are checked (e.g. "1:100 All", "1:50 Low + HQ", "Off").
+                var DOTS_SHORT_LABEL = { served_pt800hq: 'HQ', low_quality_only: 'Low', isolated_pt400: 'No' };
+                var checkedCheckboxes = document.querySelectorAll('.dots-access-checkbox:checked');
+                var checkedMetrics = Array.from(checkedCheckboxes).map(function (cb) { return cb.value; });
+                var dotsLabel;
+                if (checkedMetrics.length === 0) {
+                    dotsLabel = 'Off';
+                } else if (checkedMetrics.length === 3) {
+                    var perUnit = dotsPerUnitForZoom(map.getZoom());
+                    dotsLabel = '1:' + perUnit + ' All';
+                } else {
+                    var perUnit = dotsPerUnitForZoom(map.getZoom());
+                    var shortLabels = checkedMetrics.map(function (m) { return DOTS_SHORT_LABEL[m] || m; });
+                    dotsLabel = '1:' + perUnit + ' ' + shortLabels.join(' + ');
+                }
+
+                settingsMiniSummaryEl.innerHTML =
+                    '<div><strong>Colour</strong> ' + escapeHtmlGlobal(colourLabel) + '</div>' +
+                    '<div><strong>Width</strong> ' + escapeHtmlGlobal(widthLabel) + '</div>' +
+                    '<div><strong>Types</strong> ' + escapeHtmlGlobal(types.join(' + ') || 'None') + '</div>' +
+                    '<div><strong>Choropleth</strong> ' + escapeHtmlGlobal(sa2Label) + '</div>' +
+                    '<div><strong>Dots</strong> ' + escapeHtmlGlobal(dotsLabel) + '</div>';
+            }
+
+            // The mini panel sits top-right, same corner as the route detail/search panel (#panel),
+            // which only appears once a route or SA2 is selected. If that panel is visible, nudge
+            // the mini panel down below it so the two never overlap.
+            function positionMiniPanel() {
+                if (!settingsMiniEl || settingsMiniEl.style.display === 'none') return;
+                var panelEl = document.getElementById('panel');
+                if (panelEl && getComputedStyle(panelEl).display !== 'none') {
+                    var rect = panelEl.getBoundingClientRect();
+                    settingsMiniEl.style.top = (rect.bottom + 12) + 'px';
+                } else {
+                    settingsMiniEl.style.top = '16px';
+                }
+            }
+
+            function collapseSettingsPanel() {
+                freqControlEl.style.display = 'none';
+                renderSettingsSummary();
+                settingsMiniEl.style.display = 'block';
+                positionMiniPanel();
+            }
+
+            function expandSettingsPanel() {
+                settingsMiniEl.style.display = 'none';
+                freqControlEl.style.display = '';
+            }
+
+            settingsCloseBtn.addEventListener('click', collapseSettingsPanel);
+            settingsMiniEl.addEventListener('click', expandSettingsPanel);
+            settingsMiniEl.addEventListener('keydown', function (e) {
+                if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    expandSettingsPanel();
+                }
+            });
+            window.addEventListener('resize', positionMiniPanel);
+
+            var freqSelectEl = document.getElementById('freq-select');
+            freqSelectEl.value = currentPeriod;
+            freqSelectEl.addEventListener('change', function () {
+                currentPeriod = freqSelectEl.value;
+                if (activeId) {
+                    selectRoute(activeId, false); // restyles map + refreshes detail panel for new period
+                } else {
+                    resetAllStyles();
+                }
+                updateRouteVisibility();
+                restackRoutesByFrequency();
+                renderList(searchEl.value);
+                renderSettingsSummary();
+            });
+
+            var widthSelectEl = document.getElementById('width-select');
+            widthSelectEl.value = currentWidthMode;
+            widthSelectEl.addEventListener('change', function () {
+                currentWidthMode = widthSelectEl.value;
+                if (activeId) {
+                    selectRoute(activeId, false); // restyles map + refreshes detail panel for new width mode
+                } else {
+                    resetAllStyles();
+                }
+                updateRouteVisibility();
+                restackRoutesByFrequency();
+                renderSettingsSummary();
+            });
+
+            renderLegend();
+            renderSettingsSummary();
+
+            document.querySelectorAll('.route-type-toggle').forEach(function (input) {
+                input.addEventListener('change', function () {
+                    routeTypeVisibility[this.dataset.type] = this.checked;
+                    updateRouteVisibility();
+                    renderSettingsSummary();
+                });
+            });
+
+            // ---- SA2 background choropleth ----
+            // Data: ABS SA2 2021 boundaries joined to the "Improving bus services" dashboard export.
+            var SA2_URL = 'sa2_data.geojson';
+            // ABS SA1 2021 boundaries (the sub-areas each SA2 is made up of) joined to 2021
+            // Census dwelling counts (Total_PDs_Dwellings). Used only to place dwelling dots
+            // more realistically within an SA2 - fetched lazily (only once the dots overlay
+            // is actually turned on) since most visits never touch it.
+            var SA1_URL = 'sa1_data.geojson';
+            var sa2Layer = null;
+            var sa2LayersByCode = {};
+            var sa2FeatureList = []; // { code, feature, layer, bounds } - used for manual hit-testing
+            var activeSa2Code = null;
+            var hoveredSa2Code = null;
+            var currentSa2Metric = '';
+            var hoverEffectsEnabled = true;
+            var routeHoverId = null; // route currently hovered on the map, used to suppress SA2 hover feedback
+
+            // ---- Multi-route overlap detection ----
+            // When several visible routes share the same drawn path (e.g. a high-frequency
+            // route that's fully overlapped by lower-frequency ones), Leaflet's canvas hit-test
+            // only ever reports the topmost hit layer at a point, so the routes underneath become
+            // unclickable. To fix this we do our own point-to-polyline hit test across ALL visible
+            // routes whenever the (fast, built-in) hit test tells us the cursor/tap is over *a*
+            // route, and if it finds more than one, we show a list so the user can choose.
+            var routeBoundsById = {}; // route_id -> L.LatLngBounds, precomputed once per route
+            var ROUTE_HIT_TOLERANCE_PX = 9; // on-screen px tolerance for the manual line hit test
+            var currentHoverIds = null; // ids currently previewed/highlighted from hover (1 or more)
+            var pickerOpenIds = null; // non-null while the click-to-pick popup is pinned open
+
+            var SA2_COLOR_STOPS = {
+                access: ['#ff8a80', '#ff6b6b', '#ffaa33', '#66dd99', '#22aa44'],   // light red -> dark green (light to dark, red=bad to green=good)
+                access_rev: ['#22aa44', '#66dd99', '#ffaa33', '#ff6b6b', '#ff8a80'],   // reversed for metrics where high is bad
+                seifa: ['#e8f4ff', '#a8d8ff', '#6ba8ff', '#2563eb', '#1a3a7a'],   // light blue -> dark blue
+                count: ['#fff3e0', '#ffcc80', '#ffaa33', '#ff8811', '#cc5500'],    // light amber -> dark brown (light to dark)
+                income: ['#f3e8ff', '#d8b4fe', '#a855f7', '#7c3aed', '#4c1d95']    // light purple -> dark purple
+            };
+
+            var SA2_METRICS = {
+                bus400: {
+                    prop: '% dwellings within 400m of any bus service',
+                    label: 'Any bus service within 400m', shortLabel: 'Any bus · 400m', format: 'percent',
+                    domain: [0, 1], palette: 'access',
+                    caption: 'Share of dwellings within 400m walk of any bus stop.'
+                },
+                bus800hq: {
+                    prop: '% dwellings with 800m of a high quality bus service',
+                    label: 'High-quality bus service within 800m', shortLabel: 'HQ bus · 800m', format: 'percent',
+                    domain: [0, 1], palette: 'access',
+                    caption: 'Share of dwellings within 800m of a high-frequency bus service.'
+                },
+                pt400: {
+                    prop: '% dwellings within 400m of any public transport service',
+                    label: 'Any PT within 400m', shortLabel: 'Any PT · 400m', format: 'percent',
+                    domain: [0, 1], palette: 'access',
+                    caption: 'Share of dwellings within 400m walk of any PT service (bus, train or tram).'
+                },
+                pt800hq: {
+                    prop: '% dwellings with 800m of a high quality public transport service',
+                    label: 'High-quality PT within 800m', shortLabel: 'HQ PT · 800m', format: 'percent',
+                    domain: [0, 1], palette: 'access',
+                    caption: 'Share of dwellings within 800m of a high-frequency PT service.'
+                },
+                low_quality_pt_only: {
+                    compute: function(props) {
+                        var pt400 = props['% dwellings within 400m of any public transport service'];
+                        var pt800hq = props['% dwellings with 800m of a high quality public transport service'];
+                        if (typeof pt400 !== 'number' || typeof pt800hq !== 'number' || isNaN(pt400) || isNaN(pt800hq)) return null;
+                        return pt400 - pt800hq;
+                    },
+                    label: 'Low-quality PT only', shortLabel: 'Low-quality PT only', format: 'percent',
+                    domain: [0, 1], palette: 'access_rev',
+                    caption: 'Share of dwellings within 400m of any PT minus those within 800m of high-quality PT.'
+                },
+                seifa_decile: {
+                    prop: 'SEIFA_Decile',
+                    label: 'SEIFA decile', shortLabel: 'SEIFA decile', format: 'decile',
+                    domain: [1, 10], palette: 'seifa',
+                    caption: 'SEIFA decile, 1 = most disadvantaged 10% of areas nationally, 10 = least.'
+                },
+                dwelling_density: {
+                    compute: function(props) {
+                        var dwellings = props.dwellings_2025;
+                        var area = props.area_km2;
+                        if (typeof dwellings !== 'number' || typeof area !== 'number' || area <= 0) return null;
+                        return dwellings / area;
+                    },
+                    label: 'Dwelling Density', shortLabel: 'Dwelling Density', format: 'count',
+                    domain: [0, 8000], palette: 'count', colorBy: 'percentile',
+                    caption: 'Estimated dwelling density (dwellings per km²) by SA2, 2025.'
+                },
+                num_vehicles: {
+                    prop: 'avg_vehicles_per_household',
+                    label: 'Number of Vehicles', shortLabel: 'Vehicles/household', format: 'decimal',
+                    domain: [0, 3], palette: 'count', colorBy: 'percentile',
+                    caption: 'Average number of motor vehicles per household, 2021 Census. "4 or more" households counted as 4.5.'
+                },
+                household_income: {
+                    prop: 'avg_household_income_weekly',
+                    label: 'Household Income', shortLabel: 'Household income', format: 'currency_week',
+                    domain: [500, 3000], palette: 'income', colorBy: 'percentile',
+                    caption: 'Average weekly household income, 2021 Census (households with negative/nil or not-stated income excluded).'
+                }
+            };
+
+            // ---- Dwelling dots overlay ----
+            // Each option computes an estimated dwelling count per SA2 (dwellings_2025 ×
+            // the relevant PT-access share, or its complement), the same formula used for
+            // the old people_served/people_isolated choropleth metrics. Positions are
+            // randomly scattered (rejection-sampled) within the SA2's SA1 sub-areas, weighted
+            // by each SA1's 2021 Census dwelling count (see sa1_data.geojson / sa1BySa2 below)
+            // so dots cluster more realistically towards the SA2's denser pockets instead of
+            // being equally likely anywhere across it - they still don't represent real
+            // dwelling locations, just a more plausible distribution than pure-uniform.
+            //
+            // The number of dwellings represented by one dot scales with zoom: zoomed out,
+            // one dot stands for many dwellings; zoomed in, one dot can stand for as few as 1.
+            // Breakpoints are all round numbers. Dots are stable across zoom/pan: each SA2
+            // gets a single shared pool of random points that only ever grows (never
+            // reshuffled), so zooming in reveals additional points from that same pool
+            // instead of moving the ones already on screen, and zooming out hides points
+            // from the end of the pool rather than discarding them.
+            var DOTS_ZOOM_BREAKPOINTS = [
+                { zoom: 0, per: 500 },
+                { zoom: 11, per: 200 },
+                { zoom: 12, per: 100 },
+                { zoom: 13, per: 50 },
+                { zoom: 14, per: 20 },
+                { zoom: 15, per: 10 },
+                { zoom: 16, per: 5 },
+                { zoom: 17, per: 1 }
+            ];
+
+            function dotsPerUnitForZoom(zoom) {
+                var per = DOTS_ZOOM_BREAKPOINTS[0].per;
+                for (var i = 0; i < DOTS_ZOOM_BREAKPOINTS.length; i++) {
+                    if (zoom >= DOTS_ZOOM_BREAKPOINTS[i].zoom) per = DOTS_ZOOM_BREAKPOINTS[i].per;
+                }
+                return per;
+            }
+
+            var DOT_METRICS = {
+                dwellings_by_pt_access: {
+                    computeServedCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings within 400m of any public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * pct;
+                    },
+                    computeIsolatedCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings within 400m of any public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * (1 - pct);
+                    },
+                    servedColor: '#22aa44',
+                    isolatedColor: '#aa2222',
+                    label: 'Dwellings by PT access',
+                    baseCaption: 'Green: within 400m of PT. Red: isolated from PT.'
+                },
+                served_pt400: {
+                    computeCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings within 400m of any public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * pct;
+                    },
+                    label: 'Dwellings served by PT',
+                    baseCaption: 'Dwellings within 400m of PT.',
+                    color: '#000000'
+                },
+                isolated_pt400: {
+                    computeCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings within 400m of any public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * (1 - pct);
+                    },
+                    label: 'Dwellings isolated from PT',
+                    baseCaption: 'Dwellings >400m from PT.',
+                    color: '#aa2222'
+                },
+                dwellings_by_hq_pt_access: {
+                    computeServedCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings with 800m of a high quality public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * pct;
+                    },
+                    computeIsolatedCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings with 800m of a high quality public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * (1 - pct);
+                    },
+                    servedColor: '#22aa44',
+                    isolatedColor: '#aa2222',
+                    label: 'Dwellings by high-quality PT access',
+                    baseCaption: 'Green: within 800m of high-quality PT. Red: isolated from high-quality PT.'
+                },
+                served_pt800hq: {
+                    computeCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings with 800m of a high quality public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * pct;
+                    },
+                    label: 'Dwellings served by high-quality PT',
+                    baseCaption: 'Dwellings within 800m of high-quality PT.',
+                    color: '#22aa44'
+                },
+                isolated_pt800hq: {
+                    computeCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pct = props['% dwellings with 800m of a high quality public transport service'];
+                        if (typeof dwell !== 'number' || typeof pct !== 'number' || isNaN(dwell) || isNaN(pct)) return null;
+                        return dwell * (1 - pct);
+                    },
+                    label: 'Dwellings isolated from high-quality PT',
+                    baseCaption: 'Dwellings >800m from high-quality PT.',
+                    color: '#000000'
+                },
+                low_quality_only: {
+                    computeCount: function (props) {
+                        var dwell = props['dwellings_2025'];
+                        var pctAny = props['% dwellings within 400m of any public transport service'];
+                        var pctHq = props['% dwellings with 800m of a high quality public transport service'];
+                        if (typeof dwell !== 'number' || typeof pctAny !== 'number' || typeof pctHq !== 'number' ||
+                            isNaN(dwell) || isNaN(pctAny) || isNaN(pctHq)) return null;
+                        return dwell * Math.max(0, pctAny - pctHq);
+                    },
+                    label: 'Dwellings with low-quality PT only',
+                    baseCaption: 'Dwellings within 400m of PT but not within 800m of high-quality PT.',
+                    color: '#ffaa33'
+                }
+            };
+
+            // ---- SA1 sub-areas (for realistic within-SA2 dot placement) ----
+            // sa1BySa2: SA2_CODE21 -> array of { code, feature, bounds, weight }, one entry
+            // per SA1 belonging to that SA2. `weight` is the SA1's 2021 dwelling count, used
+            // to bias which SA1 a given dot lands in so denser sub-areas get more dots instead
+            // of every dot being equally likely anywhere in the (often lumpy) SA2.
+            var sa1BySa2 = {};
+            var sa1DataPromise = null;
+            var sa1DataReady = false;
+
+            // Scans a GeoJSON Polygon/MultiPolygon's outer ring(s) only (holes are always
+            // inside the outer extent, so they don't affect the bounding box) to build an
+            // L.LatLngBounds without needing to add anything to the map.
+            function computeBoundsForFeature(feature) {
+                var minLng = Infinity, maxLng = -Infinity, minLat = Infinity, maxLat = -Infinity;
+                function scanRing(ring) {
+                    for (var i = 0; i < ring.length; i++) {
+                        var lng = ring[i][0], lat = ring[i][1];
+                        if (lng < minLng) minLng = lng;
+                        if (lng > maxLng) maxLng = lng;
+                        if (lat < minLat) minLat = lat;
+                        if (lat > maxLat) maxLat = lat;
+                    }
+                }
+                var geom = feature.geometry;
+                if (geom.type === 'Polygon') {
+                    scanRing(geom.coordinates[0]);
+                } else if (geom.type === 'MultiPolygon') {
+                    for (var i = 0; i < geom.coordinates.length; i++) scanRing(geom.coordinates[i][0]);
+                }
+                return L.latLngBounds([minLat, minLng], [maxLat, maxLng]);
+            }
+
+            // Fetches and indexes sa1_data.geojson exactly once, on first use. If it fails to
+            // load (missing file, network error, etc.) sa1DataReady stays false and dot
+            // placement transparently falls back to the previous whole-SA2 behaviour.
+            function ensureSa1Data() {
+                if (!sa1DataPromise) {
+                    sa1DataPromise = fetch(SA1_URL)
+                        .then(function (r) { if (!r.ok) throw new Error('sa1 http ' + r.status); return r.json(); })
+                        .then(function (fc) {
+                            fc.features.forEach(function (feature) {
+                                var sa2 = feature.properties.SA2_CODE21;
+                                var list = sa1BySa2[sa2];
+                                if (!list) { list = []; sa1BySa2[sa2] = list; }
+                                list.push({
+                                    code: feature.properties.SA1_CODE21,
+                                    feature: feature,
+                                    bounds: computeBoundsForFeature(feature),
+                                    weight: feature.properties.dwellings_2021 || 0
+                                });
+                            });
+                            sa1DataReady = true;
+                        })
+                        .catch(function (err) {
+                            console.warn('Could not load SA1 sub-area data, falling back to whole-SA2 dot placement:', err.message);
+                            sa1DataReady = false;
+                        });
+                }
+                return sa1DataPromise;
+            }
+
+            // Picks one of an SA2's SA1 sub-areas at random, weighted by each SA1's dwelling
+            // count, so a denser SA1 is proportionally more likely to receive the next dot.
+            // Falls back to equal weighting if none of the SA1s have dwelling data.
+            function pickWeightedSa1(sa1List) {
+                var total = 0;
+                for (var i = 0; i < sa1List.length; i++) total += sa1List[i].weight;
+                if (total <= 0) return sa1List[Math.floor(Math.random() * sa1List.length)];
+                var r = Math.random() * total;
+                for (var j = 0; j < sa1List.length; j++) {
+                    r -= sa1List[j].weight;
+                    if (r <= 0) return sa1List[j];
+                }
+                return sa1List[sa1List.length - 1];
+            }
+
+            // sa2PointPools: code -> array of L.LatLng. Shared across all dot metrics since
+            // the *positions* are metric-agnostic; only the count shown per metric differs.
+            // The pool only ever grows (append-only) so previously-shown points never move.
+            var sa2PointPools = {};
+            // dotsMetricState: metricKey -> { group: L.LayerGroup, bySa2: { code: { markers: [...], shownCount } } }
+            var dotsMetricState = {};
+            var currentDotsMetric = '';
+
+            // Reads a metric's value for a feature's properties, supporting both plain
+            // property lookups (m.prop) and derived metrics (m.compute).
+            function sa2MetricValue(metricKey, props) {
+                var m = SA2_METRICS[metricKey];
+                if (!m) return null;
+                if (typeof m.compute === 'function') return m.compute(props);
+                return props[m.prop];
+            }
+
+            function hexToRgb(hex) {
+                var n = parseInt(hex.slice(1), 16);
+                return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+            }
+
+            function rgbToHex(rgb) {
+                return '#' + rgb.map(function (v) {
+                    return Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, '0');
+                }).join('');
+            }
+
+            function interpolatePalette(stops, t) {
+                t = Math.max(0, Math.min(1, t));
+                var n = stops.length - 1;
+                var seg = Math.min(n - 1, Math.floor(t * n));
+                var localT = (t * n) - seg;
+                var c0 = hexToRgb(stops[seg]);
+                var c1 = hexToRgb(stops[seg + 1]);
+                var rgb = c0.map(function (v, i) { return v + (c1[i] - v) * localT; });
+                return rgbToHex(rgb);
+            }
+
+            function sa2ColorForValue(metricKey, value) {
+                var m = SA2_METRICS[metricKey];
+                if (value === null || value === undefined || isNaN(value)) return '#3a4155';
+                var t;
+                if (m.colorBy === 'percentile') {
+                    // Raw-count metrics (population, dwellings, served/isolated) are heavily
+                    // skewed by a handful of large-SA2 outliers, so a fixed 0..max domain
+                    // crams almost every area into one end of the palette. Rank against every
+                    // other SA2 instead, so colour reflects "high/low relative to Melbourne"
+                    // rather than "high/low relative to the single biggest area".
+                    var rank = sa2Percentile(metricKey, value); // 0-100, or null if stats not built yet
+                    t = (rank === null) ? 0.5 : rank / 100;
+                } else {
+                    t = (value - m.domain[0]) / (m.domain[1] - m.domain[0]);
+                }
+                return interpolatePalette(SA2_COLOR_STOPS[m.palette], t);
+            }
+
+            function sa2FormatValue(format, value) {
+                if (value === null || value === undefined || isNaN(value)) return 'No data';
+                switch (format) {
+                    case 'percent': return Math.round(value * 100) + '%';
+                    case 'count': return Math.round(value).toLocaleString();
+                    case 'decile': return 'Decile ' + Math.round(value);
+                    case 'score': return Math.round(value).toLocaleString();
+                    case 'decimal': return value.toFixed(2);
+                    case 'currency_week': return '$' + Math.round(value).toLocaleString() + '/wk';
+                    default: return String(value);
+                }
+            }
+
+            // ---- Percentile context ----
+            // sa2MetricStats holds a sorted array of every SA2's numeric value for each metric,
+            // built once the boundary data has loaded, so the detail panel can say things like
+            // "higher than 72% of Melbourne areas" instead of just showing a raw number.
+            var sa2MetricStats = {};
+
+            function buildSa2MetricStats() {
+                Object.keys(SA2_METRICS).forEach(function (key) {
+                    var m = SA2_METRICS[key];
+                    var vals = [];
+                    sa2FeatureList.forEach(function (entry) {
+                        var v = sa2MetricValue(key, entry.feature.properties);
+                        if (typeof v === 'number' && !isNaN(v)) vals.push(v);
+                    });
+                    vals.sort(function (a, b) { return a - b; });
+                    sa2MetricStats[key] = vals;
+                });
+            }
+
+            // Share of areas at or below this value, 0-100.
+            function sa2Percentile(metricKey, value) {
+                if (value === null || value === undefined || isNaN(value)) return null;
+                var sorted = sa2MetricStats[metricKey];
+                if (!sorted || !sorted.length) return null;
+                var lo = 0, hi = sorted.length;
+                while (lo < hi) {
+                    var mid = (lo + hi) >> 1;
+                    if (sorted[mid] <= value) lo = mid + 1; else hi = mid;
+                }
+                return Math.round((lo / sorted.length) * 100);
+            }
+
+            function sa2PercentileDisplay(metricKey, value) {
+                var rank = sa2Percentile(metricKey, value);
+                var m = SA2_METRICS[metricKey];
+                if (rank !== null && m && m.reversePercentile) {
+                    return 100 - rank;
+                }
+                return rank;
+            }
+
+            function ordinal(n) {
+                var v = Math.abs(n) % 100;
+                var t = v % 10;
+                if (v >= 11 && v <= 13) return n + 'th';
+                if (t === 1) return n + 'st';
+                if (t === 2) return n + 'nd';
+                if (t === 3) return n + 'rd';
+                return n + 'th';
+            }
+
+            function seifaBandLabel(decile) {
+                if (decile === null || decile === undefined || isNaN(decile)) return null;
+                if (decile <= 2) return 'Most disadvantaged';
+                if (decile <= 4) return 'Below average';
+                if (decile <= 6) return 'Average';
+                if (decile <= 8) return 'Above average';
+                return 'Most advantaged';
+            }
+
+            function sa2StyleFor(metricKey) {
+                return function (feature) {
+                    if (!metricKey) return { renderer: sa2Renderer, pane: 'sa2Pane', stroke: false, opacity: 0, fillOpacity: 0 };
+                    var m = SA2_METRICS[metricKey];
+                    var val = sa2MetricValue(metricKey, feature.properties);
+                    return {
+                        renderer: sa2Renderer,
+                        pane: 'sa2Pane',
+                        stroke: true,
+                        color: 'rgba(23, 27, 36, 0.35)',
+                        weight: 0.6,
+                        fillColor: sa2ColorForValue(metricKey, val),
+                        fillOpacity: 0.62
+                    };
+                };
+            }
+
+            function sa2BaseStyleObj(feature) {
+                return sa2StyleFor(currentSa2Metric)(feature);
+            }
+
+            function sa2HoverStyleObj(feature) {
+                var base = sa2BaseStyleObj(feature);
+                return Object.assign({}, base, {
+                    stroke: true,
+                    weight: 1.8,
+                    color: 'rgba(255, 176, 32, 0.8)',
+                    fillOpacity: Math.min((base.fillOpacity || 0) + 0.2, 0.9)
+                });
+            }
+
+            function sa2ActiveStyleObj(feature) {
+                var base = sa2BaseStyleObj(feature);
+                return Object.assign({}, base, {
+                    stroke: true,
+                    weight: 2.6,
+                    color: '#FFB020',
+                    fillOpacity: Math.min((base.fillOpacity || 0) + 0.26, 0.94)
+                });
+            }
+
+            function sa2StyleForCode(code) {
+                if (code === activeSa2Code) return sa2ActiveStyleObj;
+                return sa2BaseStyleObj;
+            }
+
+            // ---- Manual hit-testing ----
+            // The route lines sit in a pane above sa2Pane, and
+            // their canvas elements cover the whole map regardless of what's drawn, so real
+            // Leaflet layer click/mouseover events on the SA2 polygons never fire. We hit-test
+            // by hand against the map's own click/mousemove events instead.
+            function pointInRing(x, y, ring) {
+                var inside = false;
+                for (var i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+                    var xi = ring[i][0], yi = ring[i][1];
+                    var xj = ring[j][0], yj = ring[j][1];
+                    var intersect = ((yi > y) !== (yj > y)) &&
+                        (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+                    if (intersect) inside = !inside;
+                }
+                return inside;
+            }
+
+            function pointInPolygonRings(x, y, rings) {
+                if (!pointInRing(x, y, rings[0])) return false;
+                for (var i = 1; i < rings.length; i++) {
+                    if (pointInRing(x, y, rings[i])) return false; // inside a hole
+                }
+                return true;
+            }
+
+            function pointInFeature(latlng, feature) {
+                var x = latlng.lng, y = latlng.lat;
+                var geom = feature.geometry;
+                if (geom.type === 'Polygon') {
+                    return pointInPolygonRings(x, y, geom.coordinates);
+                } else if (geom.type === 'MultiPolygon') {
+                    for (var i = 0; i < geom.coordinates.length; i++) {
+                        if (pointInPolygonRings(x, y, geom.coordinates[i])) return true;
+                    }
+                }
+                return false;
+            }
+
+            function findSa2AtLatLng(latlng) {
+                for (var i = 0; i < sa2FeatureList.length; i++) {
+                    var entry = sa2FeatureList[i];
+                    if (!entry.bounds.contains(latlng)) continue;
+                    if (pointInFeature(latlng, entry.feature)) return entry.code;
+                }
+                return null;
+            }
+
+            // ---- Dwelling dots overlay: random point-in-polygon sampling ----
+            // Rejection-samples random lat/lngs and keeps the ones that fall inside the actual
+            // polygon (reusing the same pointInFeature test as the SA2 hit-testing above), up
+            // to `count` points or a generous attempt cap.
+            //
+            // When SA1 data is loaded, each new point first picks one of the SA2's SA1
+            // sub-areas (weighted by 2021 dwelling counts, see pickWeightedSa1) and is sampled
+            // within that SA1's own bounding box/polygon instead of the whole SA2's - this is
+            // what makes denser pockets of an SA2 get proportionally more dots rather than
+            // dots being equally likely anywhere across the (often large, uneven) SA2. If SA1
+            // data isn't available for this SA2 (still loading, failed to fetch, or no SA1s
+            // matched), it falls back to sampling across the whole SA2 polygon as before.
+            function randomPointsInFeature(entry, count) {
+                var pts = [];
+                if (count <= 0) return pts;
+                var sa1List = sa1BySa2[entry.code];
+                var useSa1 = !!(sa1List && sa1List.length);
+                var attempts = 0;
+                var maxAttempts = Math.max(500, count * 60);
+                while (pts.length < count && attempts < maxAttempts) {
+                    attempts++;
+                    var target = useSa1 ? pickWeightedSa1(sa1List) : entry;
+                    var bounds = target.bounds;
+                    var south = bounds.getSouth(), north = bounds.getNorth();
+                    var west = bounds.getWest(), east = bounds.getEast();
+                    var lat = south + Math.random() * (north - south);
+                    var lng = west + Math.random() * (east - west);
+                    var ll = L.latLng(lat, lng);
+                    if (pointInFeature(ll, target.feature)) pts.push(ll);
+                }
+                return pts;
+            }
+
+            function ensurePointPool(entry, minCount) {
+                var pool = sa2PointPools[entry.code];
+                if (!pool) { pool = []; sa2PointPools[entry.code] = pool; }
+                if (pool.length < minCount) {
+                    var extra = randomPointsInFeature(entry, minCount - pool.length);
+                    Array.prototype.push.apply(pool, extra);
+                }
+                return pool;
+            }
+
+            function ensureDotsMetricState(metricKey) {
+                var state = dotsMetricState[metricKey];
+                if (!state) {
+                    state = { group: L.layerGroup(), bySa2: {} };
+                    dotsMetricState[metricKey] = state;
+                }
+                return state;
+            }
+
+            // Sets how many of an SA2's dots should currently be visible for a metric.
+            // Grows the shared point pool/marker list the first time more dots are needed
+            // than have ever been created (positions are appended, never reshuffled), then
+            // adds or removes just the difference between what's shown now and what's
+            // wanted - so existing dots on screen never move or get regenerated.
+            function setSa2DotCount(metricKey, entry, numDots, servedDots) {
+                var m = DOT_METRICS[metricKey];
+                var state = ensureDotsMetricState(metricKey);
+                var sState = state.bySa2[entry.code];
+                var isCombined = typeof m.computeServedCount === 'function' && typeof m.computeIsolatedCount === 'function';
+                
+                if (!sState) { 
+                    if (isCombined) {
+                        sState = { servedMarkers: [], isolatedMarkers: [], servedCount: 0, isolatedCount: 0 }; 
+                    } else {
+                        sState = { markers: [], shownCount: 0 };
+                    }
+                    state.bySa2[entry.code] = sState; 
+                }
+
+                if (isCombined) {
+                    // Combined metric with served and isolated dots
+                    var isolatedDots = numDots - servedDots;
+                    var pool = ensurePointPool(entry, numDots);
+                    
+                    // Create served markers
+                    if (servedDots > sState.servedMarkers.length) {
+                        for (var i = sState.servedMarkers.length; i < servedDots; i++) {
+                            sState.servedMarkers.push(L.circleMarker(pool[i], {
+                                renderer: dotsRenderer,
+                                pane: 'dotsPane',
+                                radius: 2,
+                                stroke: false,
+                                fillColor: m.servedColor,
+                                fillOpacity: 0.85
+                            }));
+                        }
+                    }
+                    
+                    // Create isolated markers
+                    if (isolatedDots > sState.isolatedMarkers.length) {
+                        for (var j = sState.isolatedMarkers.length; j < isolatedDots; j++) {
+                            sState.isolatedMarkers.push(L.circleMarker(pool[servedDots + j], {
+                                renderer: dotsRenderer,
+                                pane: 'dotsPane',
+                                radius: 2,
+                                stroke: false,
+                                fillColor: m.isolatedColor,
+                                fillOpacity: 0.85
+                            }));
+                        }
+                    }
+                    
+                    // Show/hide served markers
+                    if (servedDots > sState.servedCount) {
+                        for (var k = sState.servedCount; k < servedDots; k++) state.group.addLayer(sState.servedMarkers[k]);
+                    } else if (servedDots < sState.servedCount) {
+                        for (var l = servedDots; l < sState.servedCount; l++) state.group.removeLayer(sState.servedMarkers[l]);
+                    }
+                    
+                    // Show/hide isolated markers
+                    if (isolatedDots > sState.isolatedCount) {
+                        for (var m2 = sState.isolatedCount; m2 < isolatedDots; m2++) state.group.addLayer(sState.isolatedMarkers[m2]);
+                    } else if (isolatedDots < sState.isolatedCount) {
+                        for (var n = isolatedDots; n < sState.isolatedCount; n++) state.group.removeLayer(sState.isolatedMarkers[n]);
+                    }
+                    
+                    sState.servedCount = servedDots;
+                    sState.isolatedCount = isolatedDots;
+                } else {
+                    // Regular single-color metric
+                    if (numDots > sState.markers.length) {
+                        var pool2 = ensurePointPool(entry, numDots);
+                        for (var i2 = sState.markers.length; i2 < numDots; i2++) {
+                            sState.markers.push(L.circleMarker(pool2[i2], {
+                                renderer: dotsRenderer,
+                                pane: 'dotsPane',
+                                radius: 2,
+                                stroke: false,
+                                fillColor: m.color,
+                                fillOpacity: 0.85
+                            }));
+                        }
+                    }
+
+                    if (numDots > sState.shownCount) {
+                        for (var j2 = sState.shownCount; j2 < numDots; j2++) state.group.addLayer(sState.markers[j2]);
+                    } else if (numDots < sState.shownCount) {
+                        for (var k2 = numDots; k2 < sState.shownCount; k2++) state.group.removeLayer(sState.markers[k2]);
+                    }
+                    sState.shownCount = numDots;
+                }
+            }
+
+            // Recomputes dot counts for the active metric at the current zoom/viewport.
+            // Only SA2s intersecting the visible map area are given dots (with dot counts
+            // for off-screen areas dropped to 0, not discarded), which keeps the point count
+            // reasonable even at the finest (1 dwelling per dot) zoom level.
+            function refreshDots(metricKey) {
+                // If no metric specified, refresh all active metrics
+                if (!metricKey) {
+                    if (activeDotsMetrics.size === 0 || !sa2FeatureList.length) return;
+                    activeDotsMetrics.forEach(function (metric) {
+                        refreshDotsForMetric(metric);
+                    });
+                    return;
+                }
+                refreshDotsForMetric(metricKey);
+            }
+
+            function refreshDotsForMetric(metricKey) {
+                if (!metricKey || !sa2FeatureList.length) return;
+                var m = DOT_METRICS[metricKey];
+                var perUnit = dotsPerUnitForZoom(map.getZoom());
+                var viewBounds = map.getBounds();
+                var isCombined = typeof m.computeServedCount === 'function' && typeof m.computeIsolatedCount === 'function';
+                
+                sa2FeatureList.forEach(function (entry) {
+                    var inView = viewBounds.intersects(entry.bounds);
+                    
+                    if (isCombined) {
+                        var servedCount = m.computeServedCount(entry.feature.properties);
+                        var isolatedCount = m.computeIsolatedCount(entry.feature.properties);
+                        var totalCount = (typeof servedCount === 'number' && !isNaN(servedCount) ? servedCount : 0) +
+                                        (typeof isolatedCount === 'number' && !isNaN(isolatedCount) ? isolatedCount : 0);
+                        var numDots = (inView && totalCount > 0) ? Math.round(totalCount / perUnit) : 0;
+                        var servedDots = numDots > 0 && typeof servedCount === 'number' && !isNaN(servedCount)
+                            ? Math.round(servedCount / perUnit) : 0;
+                        setSa2DotCount(metricKey, entry, numDots, servedDots);
+                    } else {
+                        var count = m.computeCount(entry.feature.properties);
+                        var numDots = (inView && typeof count === 'number' && !isNaN(count) && count > 0)
+                            ? Math.round(count / perUnit) : 0;
+                        setSa2DotCount(metricKey, entry, numDots);
+                    }
+                });
+                updateDotsCaption(perUnit, metricKey);
+            }
+
+            function updateDotsCaption(perUnit, metricKey) {
+                var ratioEl = document.getElementById('dots-ratio');
+                // Show caption for the first active metric
+                var metric = metricKey || Array.from(activeDotsMetrics)[0];
+                if (!metric) return;
+                ratioEl.innerHTML = '1 dot &#8776; <span class="dots-ratio-value">' + perUnit.toLocaleString() +
+                    '</span> dwelling' + (perUnit === 1 ? '' : 's');
+            }
+
+            function renderDotsLegend(metricKey) {
+                var legendEl = document.getElementById('dots-legend');
+                if (!metricKey) {
+                    legendEl.classList.remove('visible');
+                    return;
+                }
+                legendEl.classList.add('visible');
+            }
+
+            function updateDotsDisplay(metricKey) {
+                if (currentDotsMetric && dotsMetricState[currentDotsMetric]) {
+                    map.removeLayer(dotsMetricState[currentDotsMetric].group);
+                }
+                currentDotsMetric = metricKey;
+                renderDotsLegend(metricKey);
+                if (!metricKey) return;
+                ensureDotsMetricState(metricKey).group.addTo(map);
+                // Make sure SA1 sub-area data is loaded (or has failed/fallen back) before the
+                // first placement, so dots aren't placed uniformly and then never re-placed.
+                ensureSa1Data().then(function () {
+                    if (currentDotsMetric === metricKey) refreshDots();
+                });
+            }
+
+            function sa2TooltipHtml(metricKey, props) {
+                var m = SA2_METRICS[metricKey];
+                var val = sa2MetricValue(metricKey, props);
+                var valueColor = sa2ColorForValue(metricKey, val);
+                return '<div class="tt-name">' + escapeHtmlGlobal(props.Area || props.SA2_CODE21) + '</div>' +
+                    '<div class="tt-value">' + escapeHtmlGlobal(m.label) + ': <strong style="color:' + valueColor + '">' + sa2FormatValue(m.format, val) + '</strong></div>';
+            }
+
+            function routeTooltipHtml(id) {
+                var props = routesById[id].properties;
+                var nameHtml = '<div class="tt-name">' +
+                    '<span class="tt-badge" style="background:' + props.color + ';color:' + props.text_color + '">' + escapeHtmlGlobal(props.short_name) + '</span>' +
+                    escapeHtmlGlobal(props.long_name) +
+                    '</div>';
+                // When Line Colour is Off, there's no selected period to report frequency for,
+                // so the hover tooltip shows just the route name/number with no detail row.
+                if (currentPeriod === 'off') return nameHtml;
+                var freqEntry = freqEntryForRoute(props);
+                var period = currentPeriod;
+                var val = periodValue(freqEntry, period);
+                var bucketColor = freqBucket(val).color;
+                return nameHtml +
+                    '<div class="tt-value">' + escapeHtmlGlobal(PERIODS[period].label) + ': <strong style="color:' + bucketColor + '">' + escapeHtmlGlobal(fmtFreqValue(val)) + '</strong></div>';
+            }
+
+            function pointToSegmentDistSq(p, a, b) {
+                var dx = b.x - a.x, dy = b.y - a.y;
+                if (dx === 0 && dy === 0) {
+                    var ddx = p.x - a.x, ddy = p.y - a.y;
+                    return ddx * ddx + ddy * ddy;
+                }
+                var t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (dx * dx + dy * dy);
+                t = Math.max(0, Math.min(1, t));
+                var cx = a.x + t * dx, cy = a.y + t * dy;
+                var ex = p.x - cx, ey = p.y - cy;
+                return ex * ex + ey * ey;
+            }
+
+            // Minimum on-screen (layer point) distance from pt to a LineString/MultiLineString geometry.
+            function minLayerPointDistanceToGeometry(geometry, pt) {
+                var lines;
+                if (geometry.type === 'LineString') lines = [geometry.coordinates];
+                else if (geometry.type === 'MultiLineString') lines = geometry.coordinates;
+                else return Infinity;
+                var minDistSq = Infinity;
+                for (var li = 0; li < lines.length; li++) {
+                    var coords = lines[li];
+                    var prevPt = null;
+                    for (var i = 0; i < coords.length; i++) {
+                        var lp = map.latLngToLayerPoint(L.latLng(coords[i][1], coords[i][0]));
+                        if (prevPt) {
+                            var d = pointToSegmentDistSq(pt, prevPt, lp);
+                            if (d < minDistSq) minDistSq = d;
+                        }
+                        prevPt = lp;
+                    }
+                }
+                return Math.sqrt(minDistSq);
+            }
+
+            // Normalizes a route's identity for grouping multiple GTFS shapes (directions/branches/
+            // patterns) that represent the "same" logical route. Alphanumerics-only + lowercased on
+            // short_name (GTFS route_short_name can carry stray/invisible characters that differ
+            // between a route's shape variants), qualified by route_type so e.g. a bus "3" and a
+            // tram "3" are never treated as the same route.
+            function routeKeyForProps(props) {
+                var num = String(props.short_name).toLowerCase().replace(/[^a-z0-9]/g, '');
+                return props.route_type + ':' + num;
+            }
+
+            // Built once route data is loaded: maps a route key to every route_id (shape) sharing
+            // that key, so a click/hover on any one shape can resolve the full set belonging to the
+            // same logical route.
+            var idsByRouteKey = {};
+            function buildRouteGroups() {
+                idsByRouteKey = {};
+                Object.keys(routesById).forEach(function (id) {
+                    var key = routeKeyForProps(routesById[id].properties);
+                    (idsByRouteKey[key] || (idsByRouteKey[key] = [])).push(id);
+                });
+            }
+
+            // Returns every route_id (shape) belonging to the same logical route as `id`, so callers
+            // can treat multi-shape routes as one merged entity for highlighting/selection/zoom.
+            function routeGroupIds(id) {
+                var key = routeKeyForProps(routesById[id].properties);
+                return idsByRouteKey[key] || [id];
+            }
+
+            function isInActiveGroup(id) {
+                return !!activeGroupIds && activeGroupIds.indexOf(id) !== -1;
+            }
+
+
+            // cheaply pre-filtered by each route's bounding box before doing the precise line test.
+            function candidateRoutesAt(latlng) {
+                var pt = map.latLngToLayerPoint(latlng);
+                var tol = ROUTE_HIT_TOLERANCE_PX;
+                var matches = [];
+                Object.keys(layersById).forEach(function (id) {
+                    if (!map.hasLayer(layersById[id])) return;
+                    var bounds = routeBoundsById[id];
+                    if (!bounds) return;
+                    var sw = map.latLngToLayerPoint(bounds.getSouthWest());
+                    var ne = map.latLngToLayerPoint(bounds.getNorthEast());
+                    var minX = Math.min(sw.x, ne.x) - tol, maxX = Math.max(sw.x, ne.x) + tol;
+                    var minY = Math.min(sw.y, ne.y) - tol, maxY = Math.max(sw.y, ne.y) + tol;
+                    if (pt.x < minX || pt.x > maxX || pt.y < minY || pt.y > maxY) return;
+                    if (minLayerPointDistanceToGeometry(routesById[id].geometry, pt) <= tol) matches.push(id);
+                });
+                matches.sort(function (a, b) {
+                    var pa = routesById[a].properties, pb = routesById[b].properties;
+                    var na = leadingNumber(pa.short_name), nb = leadingNumber(pb.short_name);
+                    if (na !== nb) return na - nb;
+                    return pa.short_name.localeCompare(pb.short_name);
+                });
+                // A single logical route (e.g. "753") is often split across several route_id shapes
+                // — different directions/branches/patterns — which can all pass through the same
+                // point. Those aren't meaningfully different choices for the user, so keep only the
+                // first (by the sort above) route_id per unique route key (see routeKeyForProps).
+                var seenNumbers = {};
+                var deduped = [];
+                matches.forEach(function (id) {
+                    var key = routeKeyForProps(routesById[id].properties);
+                    if (seenNumbers[key]) return;
+                    seenNumbers[key] = true;
+                    deduped.push(id);
+                });
+                return deduped;
+            }
+
+            // Applies hover preview styling to exactly `ids` (removing it from anything no longer hovered)
+            // and shows either the single-route tooltip or the multi-route list, following the cursor.
+            function setRouteHoverState(ids, clientX, clientY) {
+                if (currentHoverIds) {
+                    currentHoverIds.forEach(function (id) {
+                        if (ids.indexOf(id) === -1) unpreviewRoute(id);
+                    });
+                }
+                ids.forEach(function (id) { previewRoute(id); });
+                currentHoverIds = ids.length ? ids : null;
+                routeHoverId = ids.length ? ids[0] : null;
+                if (ids.length === 1) {
+                    showRouteTooltip(ids[0], clientX, clientY);
+                } else if (ids.length > 1) {
+                    showMultiRouteTooltip(ids, clientX, clientY, false);
+                } else {
+                    hideRouteTooltip();
+                }
+                map.getContainer().style.cursor = ids.length ? 'pointer' : '';
+            }
+
+            function clearRouteHoverState() {
+                if (currentHoverIds) {
+                    currentHoverIds.forEach(function (id) { unpreviewRoute(id); });
+                }
+                currentHoverIds = null;
+                routeHoverId = null;
+                hideRouteTooltip();
+                map.getContainer().style.cursor = '';
+            }
+
+            // Builds the multi-route tooltip content. In "pinned" (picker) mode the rows become
+            // clickable buttons that select a route and close the popup; a close button is added too.
+            function buildMultiRouteTooltip(el, ids, pinned) {
+                el.innerHTML = '';
+                var headerRow = document.createElement('div');
+                headerRow.className = 'tt-multi-header-row';
+                var header = document.createElement('div');
+                header.className = 'tt-multi-header';
+                header.textContent = ids.length + ' routes run here' + (pinned ? ' — pick one' : '');
+                headerRow.appendChild(header);
+                if (pinned) {
+
+                    var closeBtn = document.createElement('button');
+                    closeBtn.className = 'tt-picker-close';
+                    closeBtn.type = 'button';
+                    closeBtn.setAttribute('aria-label', 'Close');
+                    closeBtn.textContent = '×';
+                    closeBtn.addEventListener('click', function (evt) {
+                        evt.stopPropagation();
+                        closePicker();
+                    });
+                    headerRow.appendChild(closeBtn);
+                }
+                el.appendChild(headerRow);
+
+                if (currentPeriod !== 'off') {
+                    var combinedPeriod = currentPeriod;
+                    var combinedWaits = ids.map(function (id) {
+                        var p = routesById[id].properties;
+                        return periodValue(freqEntryForRoute(p), combinedPeriod);
+                    });
+                    var combinedWait = harmonicMeanWait(combinedWaits);
+                    var combinedParts = fmtCombinedFreqValue(combinedWait);
+                    if (combinedParts) {
+                        var combinedBucketColor = freqBucket(combinedWait).color;
+                        var combinedRow = document.createElement('div');
+                        combinedRow.className = 'tt-combined-freq';
+                        combinedRow.innerHTML = escapeHtmlGlobal(combinedParts.prefix) +
+                            '<strong style="color:' + combinedBucketColor + '">' + escapeHtmlGlobal(combinedParts.bold) + '</strong>';
+                        el.appendChild(combinedRow);
+                    }
+                }
+
+                var list = document.createElement('div');
+                list.className = 'tt-multi-list';
+                ids.forEach(function (id) {
+                    var props = routesById[id].properties;
+                    var row = document.createElement('div');
+                    row.className = 'tt-row' + (pinned ? ' tt-row-pick' : '');
+                    var nameHtml = '<div class="tt-name">' +
+                        '<span class="tt-badge" style="background:' + props.color + ';color:' + props.text_color + '">' + escapeHtmlGlobal(props.short_name) + '</span>' +
+                        escapeHtmlGlobal(props.long_name) +
+                        '</div>';
+                    if (currentPeriod === 'off') {
+                        row.innerHTML = nameHtml;
+                    } else {
+                        var freqEntry = freqEntryForRoute(props);
+                        var period = currentPeriod;
+                        var val = periodValue(freqEntry, period);
+                        var bucketColor = freqBucket(val).color;
+                        row.innerHTML = nameHtml +
+                            '<div class="tt-value">' + escapeHtmlGlobal(PERIODS[period].label) + ': <strong style="color:' + bucketColor + '">' + escapeHtmlGlobal(fmtFreqValue(val)) + '</strong></div>';
+                    }
+                    if (pinned) {
+                        row.tabIndex = 0;
+                        row.setAttribute('role', 'button');
+                        row.addEventListener('click', function (evt) {
+                            evt.stopPropagation();
+                            closePicker();
+                            selectRoute(id, true);
+                        });
+                        row.addEventListener('keydown', function (evt) {
+                            if (evt.key === 'Enter' || evt.key === ' ') {
+                                evt.preventDefault();
+                                evt.stopPropagation();
+                                closePicker();
+                                selectRoute(id, true);
+                            }
+                        });
+                    }
+                    list.appendChild(row);
+                });
+                el.appendChild(list);
+            }
+
+            function showMultiRouteTooltip(ids, clientX, clientY, pinned) {
+                // Only check hoverEffectsEnabled when hovering (not pinned). When pinned (picker opened by click),
+                // always show the UI regardless of hover effects setting. Cursor will still show on hover.
+                if (!hoverEffectsEnabled && !pinned) {
+                    // Show just an info icon when details are hidden on hover
+                    var el = document.getElementById('route-hover-tooltip');
+                    el.style.maxWidth = '300px';
+                    el.innerHTML = '<div style="font-size:20px;text-align:center;">ℹ️</div>';
+                    el.style.display = 'block';
+                    el.style.pointerEvents = 'none';
+                    positionTooltipEl(el, clientX, clientY);
+                    return;
+                }
+                if (!pinned && (activeId || activeSa2Code)) return;
+                var el = document.getElementById('route-hover-tooltip');
+                el.style.maxWidth = '300px';
+                buildMultiRouteTooltip(el, ids, pinned);
+                el.style.display = 'block';
+                el.style.pointerEvents = pinned ? 'auto' : 'none';
+                positionTooltipEl(el, clientX, clientY);
+            }
+
+            // Pins the multi-route tooltip open as an interactive picker; the user must click a row
+            // (or dismiss it) before anything else on the map responds to clicks.
+            function openPicker(ids, clientX, clientY) {
+                if (currentHoverIds) {
+                    currentHoverIds.forEach(function (id) {
+                        if (ids.indexOf(id) === -1) unpreviewRoute(id);
+                    });
+                }
+                ids.forEach(function (id) { previewRoute(id); });
+                currentHoverIds = ids;
+                pickerOpenIds = ids;
+                routeHoverId = ids[0];
+                dimAllExcept(ids);
+                showMultiRouteTooltip(ids, clientX, clientY, true);
+                map.getContainer().style.cursor = 'pointer';
+            }
+
+            function closePicker() {
+                if (!pickerOpenIds) return;
+                resetAllStyles();
+                currentHoverIds = null;
+                pickerOpenIds = null;
+                routeHoverId = null;
+                hideRouteTooltip();
+                map.getContainer().style.cursor = '';
+            }
+
+            function renderSa2Legend(metricKey) {
+                var legendEl = document.getElementById('sa2-legend');
+                var barEl = document.getElementById('sa2-gradient-bar');
+                var minEl = document.getElementById('sa2-legend-min');
+                var maxEl = document.getElementById('sa2-legend-max');
+                var capEl = document.getElementById('sa2-legend-caption');
+
+                if (!metricKey) {
+                    legendEl.classList.remove('visible');
+                    return;
+                }
+                var m = SA2_METRICS[metricKey];
+                var stops = SA2_COLOR_STOPS[m.palette];
+                barEl.style.background = 'linear-gradient(to right, ' + stops.join(', ') + ')';
+                if (m.colorBy === 'percentile') {
+                    var sorted = sa2MetricStats[metricKey];
+                    var lo = (sorted && sorted.length) ? sorted[0] : m.domain[0];
+                    var hi = (sorted && sorted.length) ? sorted[sorted.length - 1] : m.domain[1];
+                    minEl.textContent = 'Lowest (' + sa2FormatValue(m.format, lo) + ')';
+                    maxEl.textContent = 'Highest (' + sa2FormatValue(m.format, hi) + ')';
+                    capEl.textContent = m.caption;
+                } else {
+                    minEl.textContent = sa2FormatValue(m.format, m.domain[0]);
+                    maxEl.textContent = sa2FormatValue(m.format, m.domain[1]);
+                    capEl.textContent = m.caption;
+                }
+                legendEl.classList.add('visible');
+            }
+
+            function updateSa2Display(metricKey) {
+                currentSa2Metric = metricKey;
+                renderSa2Legend(metricKey);
+                if (!sa2Layer) return;
+                sa2Layer.eachLayer(function (layer) {
+                    var code = layer.feature.properties.SA2_CODE21;
+                    layer.setStyle(sa2StyleForCode(code)(layer.feature));
+                    if (metricKey) {
+                        layer.unbindTooltip();
+                        layer.bindTooltip(sa2TooltipHtml(metricKey, layer.feature.properties), {
+                            sticky: true,
+                            className: 'sa2-tooltip',
+                            direction: 'top',
+                            offset: [0, -6]
+                        });
+                    } else {
+                        layer.unbindTooltip();
+                    }
+                });
+            }
+
+            function sa2MetricCardHtml(metricKey, props) {
+                var m = SA2_METRICS[metricKey];
+                var val = sa2MetricValue(metricKey, props);
+                var hasVal = typeof val === 'number' && !isNaN(val);
+                var color = hasVal ? sa2ColorForValue(metricKey, val) : '#5a6172';
+                var fillPct = hasVal
+                    ? Math.max(0, Math.min(1, (val - m.domain[0]) / (m.domain[1] - m.domain[0]))) * 100
+                    : 0;
+                var rank = hasVal ? sa2PercentileDisplay(metricKey, val) : null;
+                var caption = hasVal
+                    ? (rank !== null ? ordinal(rank) + ' percentile' : '')
+                    : 'No data for this area';
+                return '<div class="sa2-metric-card">' +
+                    '<p class="sa2-metric-card-label">' + escapeHtml(m.shortLabel || m.label) + '</p>' +
+                    '<p class="sa2-metric-value" style="color:' + color + '">' + escapeHtml(sa2FormatValue(m.format, val)) + '</p>' +
+                    '<div class="sa2-metric-track"><div class="sa2-metric-fill" style="width:' + fillPct + '%;background:' + color + '"></div></div>' +
+                    '<p class="sa2-metric-caption">' + escapeHtml(caption) + '</p>' +
+                    '</div>';
+            }
+
+            function sa2SeifaCardHtml(props) {
+                var decile = props['SEIFA_Decile'];
+                var hasDecile = typeof decile === 'number' && !isNaN(decile);
+                var stops = SA2_COLOR_STOPS.seifa;
+                var markerPct = hasDecile ? ((decile - 1) / 9) * 100 : null;
+                var color = hasDecile ? interpolatePalette(stops, (decile - 1) / 9) : '#5a6172';
+                return '<div class="sa2-metric-card">' +
+                    '<p class="sa2-metric-card-label">SEIFA decile</p>' +
+                    '<p class="sa2-metric-value" style="color:' + color + '">' + escapeHtml(hasDecile ? 'Decile ' + Math.round(decile) : 'No data') + '</p>' +
+                    '<div class="sa2-decile-scale" style="background:linear-gradient(to right,' + stops.join(',') + ')">' +
+                    (markerPct !== null ? '<div class="sa2-decile-marker" style="left:' + markerPct + '%"></div>' : '') +
+                    '</div>' +
+                    '<div class="sa2-decile-labels"><span>Low</span><span>High</span></div>' +
+                    '</div>';
+            }
+
+            function sa2StatCardHtml(metricKey, props) {
+                var m = SA2_METRICS[metricKey];
+                var val = sa2MetricValue(metricKey, props);
+                var hasVal = typeof val === 'number' && !isNaN(val);
+                var rank = hasVal ? sa2PercentileDisplay(metricKey, val) : null;
+                var caption = hasVal && rank !== null ? ordinal(rank) + ' percentile' : 'No data';
+                return '<div class="sa2-stat-card">' +
+                    '<p class="sa2-stat-card-value">' + escapeHtml(hasVal ? Math.round(val).toLocaleString() : '—') + '</p>' +
+                    '<p class="sa2-stat-card-label">' + escapeHtml(m.shortLabel || m.label) + '</p>' +
+                    '<p class="sa2-stat-card-caption">' + escapeHtml(caption) + '</p>' +
+                    '</div>';
+            }
+
+            function sa2ProfileHtml(props) {
+                var html = '';
+                html += '<p class="block-label">Transit access</p>';
+                html += '<div class="sa2-metric-grid">' +
+                    sa2MetricCardHtml('pt400', props) +
+                    sa2MetricCardHtml('pt800hq', props) +
+                    '</div>';
+
+                html += '<p class="block-label">Area profile</p>';
+                html += '<div class="sa2-area-profile">' +
+                    sa2SeifaCardHtml(props) +
+                    sa2MetricCardHtml('dwelling_density', props) +
+                    sa2MetricCardHtml('num_vehicles', props) +
+                    sa2MetricCardHtml('household_income', props) +
+                    '</div>';
+
+                return html;
+            }
+
+            function renderSa2Detail(code) {
+                var layer = sa2LayersByCode[code];
+                if (!layer) return;
+                var props = layer.feature.properties;
+
+                detailEl.style.display = 'block';
+                detailEl.innerHTML =
+                    '<div class="detail-head">' +
+                    '<div class="detail-head-top">' +
+                    '<h2 class="detail-title">' + escapeHtml(props.Area) + '</h2>' +
+                    '<button class="detail-close-btn" id="sa2-back-btn" aria-label="Close SA2 details">×</button>' +
+                    '</div>' +
+                    '</div>' +
+                    '<div class="detail-body">' +
+                    sa2ProfileHtml(props) +
+                    '</div>';
+
+                document.getElementById('sa2-back-btn').addEventListener('click', clearSa2Selection);
+            }
+
+            function selectSa2(code) {
+                if (activeId) {
+                    activeId = null;
+                    activeGroupIds = null;
+                    resetAllStyles();
+                    updateUrl(null);
+                }
+                if (activeSa2Code && activeSa2Code !== code && sa2LayersByCode[activeSa2Code]) {
+                    sa2LayersByCode[activeSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[activeSa2Code].feature));
+                }
+                activeSa2Code = code;
+                var layer = sa2LayersByCode[code];
+                if (layer) {
+                    layer.setStyle(sa2ActiveStyleObj(layer.feature));
+                    layer.bringToFront();
+                    if (zoomOnClickEnabled) {
+                        map.flyToBounds(layer.getBounds(), { paddingTopRight: [panelPad(), 40], paddingBottomLeft: [40, 40], duration: 0.6 });
+                    }
+                }
+                document.getElementById('panel').style.display = 'flex';
+                positionMiniPanel();
+                renderSa2Detail(code);
+                updateSa2Url(code);
+            }
+
+            function clearSa2Selection() {
+                if (activeSa2Code && sa2LayersByCode[activeSa2Code]) {
+                    sa2LayersByCode[activeSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[activeSa2Code].feature));
+                }
+                if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                    sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                }
+                activeSa2Code = null;
+                document.getElementById('panel').style.display = 'none';
+                positionMiniPanel();
+                detailEl.style.display = 'none';
+                detailEl.innerHTML = '';
+                updateSa2Url(null);
+            }
+
+            function sa2NameOnlyTooltipHtml(props) {
+                return '<div class="tt-name">' + escapeHtmlGlobal(props.Area || props.SA2_CODE21) + '</div>';
+            }
+
+            function showSa2Tooltip(code, clientX, clientY) {
+                // Don't show hover tooltip if a route or SA2 detail panel is open
+                if (activeId || activeSa2Code) return;
+                var layer = sa2LayersByCode[code];
+                if (!layer) return;
+                var el = document.getElementById('sa2-hover-tooltip');
+                if (hoverEffectsEnabled) {
+                    el.innerHTML = currentSa2Metric
+                        ? sa2TooltipHtml(currentSa2Metric, layer.feature.properties)
+                        : sa2NameOnlyTooltipHtml(layer.feature.properties);
+                } else {
+                    // Show just an info icon when details are hidden
+                    el.innerHTML = '<div style="font-size:20px;text-align:center;">ℹ️</div>';
+                }
+                el.style.display = 'block';
+                positionTooltipEl(el, clientX, clientY);
+            }
+
+            function positionTooltipEl(el, clientX, clientY) {
+                // Measures the element's actual rendered size (innerHTML must already be set)
+                // so taller content, like a multi-route list, stays fully on-screen.
+                var w = el.offsetWidth || 220;
+                var h = el.offsetHeight || 60;
+                var flipX = clientX > window.innerWidth - w - 24;
+                el.style.left = flipX ? '' : (clientX + 16) + 'px';
+                el.style.right = flipX ? (window.innerWidth - clientX + 16) + 'px' : '';
+                var top = clientY - h - 16;
+                if (top < 8) top = clientY + 16;
+                if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - h - 8);
+                el.style.top = top + 'px';
+                el.style.transform = '';
+            }
+
+            function positionSa2Tooltip(clientX, clientY) {
+                positionTooltipEl(document.getElementById('sa2-hover-tooltip'), clientX, clientY);
+            }
+
+            function hideSa2Tooltip() {
+                document.getElementById('sa2-hover-tooltip').style.display = 'none';
+            }
+
+            // Fully clears SA2 hover feedback (restores the polygon's base style and hides the
+            // tooltip). Shared by mouseout-from-map and mouseenter-onto-tooltip handling, since both
+            // mean the cursor is no longer meaningfully "over" the hovered SA2.
+            function clearSa2HoverState() {
+                if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                    sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                }
+                hoveredSa2Code = null;
+                hideSa2Tooltip();
+                map.getContainer().style.cursor = '';
+            }
+
+            function showRouteTooltip(id, clientX, clientY) {
+                // Don't show hover tooltip if a route or SA2 detail panel is open
+                if (activeId || activeSa2Code) return;
+                var el = document.getElementById('route-hover-tooltip');
+                el.style.maxWidth = '240px';
+                el.style.pointerEvents = 'none';
+                if (hoverEffectsEnabled) {
+                    el.innerHTML = routeTooltipHtml(id);
+                } else {
+                    // Show just an info icon when details are hidden
+                    el.innerHTML = '<div style="font-size:20px;text-align:center;">ℹ️</div>';
+                }
+                el.style.display = 'block';
+                positionTooltipEl(el, clientX, clientY);
+            }
+
+            function positionRouteTooltip(clientX, clientY) {
+                positionTooltipEl(document.getElementById('route-hover-tooltip'), clientX, clientY);
+            }
+
+            function hideRouteTooltip() {
+                var el = document.getElementById('route-hover-tooltip');
+                el.style.display = 'none';
+                el.style.pointerEvents = 'none';
+            }
+
+            function setupSa2Interaction() {
+                var mapContainer = map.getContainer();
+                var pendingEvent = null;
+                var rafScheduled = false;
+
+                function handleMove(latlng, clientX, clientY) {
+                    if (!hoverEffectsEnabled) {
+                        if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                            sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                        }
+                        hoveredSa2Code = null;
+                        hideSa2Tooltip();
+                        mapContainer.style.cursor = '';
+                        return;
+                    }
+
+                    // Routes sit visually above the SA2 choropleth, so they get first refusal on
+                    // every hover: if the cursor is over any visible route, that wins and SA2 hover
+                    // feedback is suppressed. This single check (plus the click check below) is the
+                    // only hit-testing this map does for routes — no separate per-route layers needed.
+                    if (!pickerOpenIds) {
+                        var routeCandidates = candidateRoutesAt(latlng);
+                        if (routeCandidates.length) {
+                            setRouteHoverState(routeCandidates, clientX, clientY);
+                            if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                                sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                            }
+                            hoveredSa2Code = null;
+                            hideSa2Tooltip();
+                            return;
+                        }
+                        if (routeHoverId) clearRouteHoverState();
+                    }
+
+                    // Don't hover SA2s when a route picker is open
+                    if (pickerOpenIds) {
+                        if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                            sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                        }
+                        hoveredSa2Code = null;
+                        hideSa2Tooltip();
+                        mapContainer.style.cursor = '';
+                        return;
+                    }
+
+                    var code = findSa2AtLatLng(latlng);
+
+                    if (code === hoveredSa2Code) {
+                        if (code) positionSa2Tooltip(clientX, clientY);
+                        return;
+                    }
+
+                    if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                        sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                    }
+
+                    hoveredSa2Code = code;
+
+                    if (code) {
+                        if (code !== activeSa2Code && sa2LayersByCode[code]) {
+                            sa2LayersByCode[code].setStyle(sa2HoverStyleObj(sa2LayersByCode[code].feature));
+                            sa2LayersByCode[code].bringToFront();
+                        }
+                        showSa2Tooltip(code, clientX, clientY);
+                        mapContainer.style.cursor = 'pointer';
+                    } else {
+                        hideSa2Tooltip();
+                        mapContainer.style.cursor = '';
+                    }
+                }
+
+                map.on('mousemove', function (e) {
+                    pendingEvent = e;
+                    if (rafScheduled) return;
+                    rafScheduled = true;
+                    requestAnimationFrame(function () {
+                        rafScheduled = false;
+                        if (!pendingEvent) return;
+                        handleMove(pendingEvent.latlng, pendingEvent.originalEvent.clientX, pendingEvent.originalEvent.clientY);
+                    });
+                });
+
+                map.on('mouseout', function () {
+                    clearSa2HoverState();
+                    if (routeHoverId && !pickerOpenIds) clearRouteHoverState();
+                });
+
+                // Both hover tooltips are visually positioned on top of the map/panel, but even
+                // with pointer-events:none they can sit at the very edge of the map container or
+                // over other UI. If the cursor lands on the tooltip itself, treat that the same as
+                // having moved off the hovered feature — hide it immediately rather than leaving
+                // stale hover info stuck on screen. Skip this while a route picker is pinned open,
+                // since that popup is meant to be interacted with.
+                document.getElementById('sa2-hover-tooltip').addEventListener('mouseenter', function () {
+                    clearSa2HoverState();
+                });
+                document.getElementById('route-hover-tooltip').addEventListener('mouseenter', function () {
+                    if (pickerOpenIds) return;
+                    clearRouteHoverState();
+                });
+
+                map.on('click', function (e) {
+                    if (pickerOpenIds) { closePicker(); return; }
+
+                    var routeCandidates = candidateRoutesAt(e.latlng);
+                    if (routeCandidates.length > 1) {
+                        openPicker(routeCandidates, e.originalEvent.clientX, e.originalEvent.clientY);
+                        return;
+                    } else if (routeCandidates.length === 1) {
+                        selectRoute(routeCandidates[0], true);
+                        return;
+                    }
+
+                    var code = findSa2AtLatLng(e.latlng);
+                    if (code) {
+                        hideSa2Tooltip();
+                        selectSa2(code);
+                    } else {
+                        if (activeSa2Code) clearSa2Selection();
+                        if (activeId) clearSelection();
+                    }
+                });
+            }
+
+            document.getElementById('sa2-select').addEventListener('change', function () {
+                updateSa2Display(this.value);
+                renderSettingsSummary();
+            });
+
+            // Track active dot metrics
+            var activeDotsMetrics = new Set();
+
+            // Handle PT access checkbox changes
+            var dotsCheckboxes = document.querySelectorAll('.dots-access-checkbox');
+            dotsCheckboxes.forEach(function (checkbox) {
+                checkbox.addEventListener('change', function () {
+                    var metric = this.value;
+                    if (this.checked) {
+                        activeDotsMetrics.add(metric);
+                        ensureDotsMetricState(metric).group.addTo(map);
+                        ensureSa1Data().then(function () {
+                            if (activeDotsMetrics.has(metric)) refreshDots();
+                        });
+                    } else {
+                        activeDotsMetrics.delete(metric);
+                        if (dotsMetricState[metric]) {
+                            map.removeLayer(dotsMetricState[metric].group);
+                        }
+                    }
+                    renderDotsLegend(activeDotsMetrics.size > 0 ? metric : null);
+                    renderSettingsSummary();
+                });
+            });
+
+            // Update the moveend handler to refresh all active metrics
+            map.on('moveend', function () {
+                if (activeDotsMetrics.size > 0) {
+                    activeDotsMetrics.forEach(function (metric) {
+                        if (dotsMetricState[metric]) refreshDots(metric);
+                    });
+                    renderSettingsSummary();
+                }
+            });
+
+            document.getElementById('zoom-on-click-toggle-input').addEventListener('change', function () {
+                zoomOnClickEnabled = this.checked;
+            });
+
+            document.getElementById('sa2-hover-toggle-input').addEventListener('change', function () {
+                hoverEffectsEnabled = this.checked;
+                if (!hoverEffectsEnabled) {
+                    hideSa2Tooltip();
+                    closePicker();
+                    clearRouteHoverState();
+                    if (hoveredSa2Code && hoveredSa2Code !== activeSa2Code && sa2LayersByCode[hoveredSa2Code]) {
+                        sa2LayersByCode[hoveredSa2Code].setStyle(sa2BaseStyleObj(sa2LayersByCode[hoveredSa2Code].feature));
+                    }
+                    hoveredSa2Code = null;
+                    map.getContainer().style.cursor = '';
+                }
+            });
+
+            document.addEventListener('keydown', function (e) {
+                if (e.key === 'Escape') {
+                    // Close in order of priority: picker > SA2 detail > route detail > settings > zoom to fit all
+                    if (pickerOpenIds) {
+                        closePicker();
+                        return;
+                    }
+                    if (activeSa2Code) {
+                        clearSa2Selection();
+                        return;
+                    }
+                    if (activeId) {
+                        clearSelection();
+                        return;
+                    }
+                    // If settings panel is expanded, minimize it
+                    if (freqControlEl && freqControlEl.style.display !== 'none') {
+                        collapseSettingsPanel();
+                        return;
+                    }
+                    // Finally, zoom to show all routes
+                    if (fullBounds) {
+                        map.fitBounds(fullBounds, { paddingTopRight: [panelPad(), 40], paddingBottomLeft: [40, 40], duration: 0.6 });
+                    }
+                }
+            });
+
+            var sa2Fetch = fetch(SA2_URL)
+                .then(function (r) { if (!r.ok) throw new Error('sa2 http ' + r.status); return r.json(); })
+                .then(function (fc) {
+                    sa2Layer = L.geoJSON(fc, {
+                        style: sa2StyleFor(currentSa2Metric),
+                        interactive: false
+                    }).addTo(map);
+
+                    sa2Layer.eachLayer(function (layer) {
+                        var code = layer.feature.properties.SA2_CODE21;
+                        sa2LayersByCode[code] = layer;
+                        sa2FeatureList.push({
+                            code: code,
+                            feature: layer.feature,
+                            layer: layer,
+                            bounds: layer.getBounds()
+                        });
+                    });
+
+                    buildSa2MetricStats();
+
+                    updateSa2Display(currentSa2Metric);
+                    setupSa2Interaction();
+                    if (currentDotsMetric) updateDotsDisplay(currentDotsMetric);
+
+                    // deep-link support: ?sa2=213011343
+                    var sa2Params = new URLSearchParams(window.location.search);
+                    var wantedSa2 = sa2Params.get('sa2');
+                    if (wantedSa2 && sa2LayersByCode[wantedSa2]) {
+                        selectSa2(wantedSa2);
+                    }
+                })
+                .catch(function (err) {
+                    console.warn('Could not load SA2 background data:', err.message);
+                    document.getElementById('sa2-control').style.display = 'none';
+                });
+
+            var freqFetch = fetch(FREQ_URL)
+                .then(function (r) { if (!r.ok) throw new Error('freq http ' + r.status); return r.json(); })
+                .catch(function (err) {
+                    console.warn('Could not load frequency data:', err.message);
+                    return {};
+                });
+
+            // Blends a hex colour toward mid-grey so it reads as muted/desaturated rather than
+            // the full-strength GTFS brand colour — used for the static train backdrop layer.
+            function dullColor(hex, amount) {
+                return '#808080'
+            }
+
+            // ---- Train overlay: static grey backdrop, no frequency data, not clickable ----
+            var trainLayer = null;
+            var trainVisible = true;
+            fetch('train.geojson')
+                .then(function (r) { if (!r.ok) throw new Error('train http ' + r.status); return r.json(); })
+                .then(function (fc) {
+                    trainLayer = L.geoJSON(fc, {
+                        interactive: false,
+                        style: function (f) {
+                            return {
+                                color: dullColor(f.properties.color),
+                                weight: BASE_LINE_WIDTH * TRAIN_MODE_MULTIPLIER,
+                                opacity: 0.7,
+                                lineCap: 'round',
+                                lineJoin: 'round',
+                                renderer: trainRenderer
+                            };
+                        }
+                    });
+                    if (trainVisible) trainLayer.addTo(map);
+                })
+                .catch(function (err) {
+                    console.warn('Could not load train overlay data:', err.message);
+                    document.getElementById('train-toggle-input').closest('.sa2-hover-toggle').style.display = 'none';
+                });
+
+            document.getElementById('train-toggle-input').addEventListener('change', function () {
+                trainVisible = this.checked;
+                if (!trainLayer) return;
+                if (trainVisible) {
+                    trainLayer.addTo(map);
+                } else {
+                    map.removeLayer(trainLayer);
+                }
+                renderSettingsSummary();
+            });
+
+            var routesFetch = fetch('routes.geojson')
+                .then(function (r) { return r.json(); });
+
+            Promise.all([routesFetch, freqFetch])
+                .then(function (results) {
+                    var fc = results[0];
+                    var rawFreq = results[1] || {};
+                    freqById = { bus: {}, tram: {} };
+                    Object.keys(rawFreq).forEach(function (key) {
+                        var entry = rawFreq[key];
+                        var routeType = MODE_TYPE_TO_ROUTE_TYPE[entry && entry.mode_type];
+                        if (!routeType) return; // unknown mode (e.g. train) — not drawn on this map
+                        freqById[routeType][entry.route_number || key] = entry;
+                    });
+
+                    fc.features.forEach(function (f) {
+                        routesById[f.properties.route_id] = f;
+                    });
+                    buildRouteGroups();
+
+                    var geoLayer = L.geoJSON(fc, {
+                        style: function (f) { return baseStyle(f.properties); },
+                        interactive: false, // hit-testing is handled once, globally — see candidateRoutesAt
+                        onEachFeature: function (f, layer) {
+                            layersById[f.properties.route_id] = layer;
+                            routeBoundsById[f.properties.route_id] = layer.getBounds();
+                        }
+                    }).addTo(map);
+
+                    fullBounds = geoLayer.getBounds();
+                    updateRouteVisibility();
+                    restackRoutesByFrequency();
+                    renderList('');
+
+                    // deep-link support: ?route=57
+                    var params = new URLSearchParams(window.location.search);
+                    var wanted = params.get('route');
+                    if (wanted) {
+                        var match = Object.keys(routesById).find(function (id) {
+                            return routesById[id].properties.short_name === wanted;
+                        });
+                        if (match) selectRoute(match, true);
+                    }
+                })
+                .catch(function (err) {
+                    listEl.innerHTML = '<div class="empty-state">Couldn’t load route data.<br>' + escapeHtml(err.message) + '</div>';
+                    console.error(err);
+                });
+
+        })();

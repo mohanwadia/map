@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+    <title>Melbourne Transit Map</title>
+    <meta name="description"
+        content="Explore Melbourne's complex Public Transit Network">
+
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <!-- Only 'Inter' is actually referenced anywhere in this file's CSS (Source Serif 4 /
+         JetBrains Mono / Manrope are used but were never loaded, so they were already silently
+         falling back to system fonts). Barlow Condensed and IBM Plex Mono were being downloaded
+         for nothing — dropped to save an extra font request and some render-blocking time. -->
+    <link
+        href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap"
+        rel="stylesheet">
+
+    <link rel="stylesheet" href="styles.css">
+</head>
+
+<body>
+
+    <div id="map"></div>
+    <a id="watermark" href="https://mohanwadia.com/blog" target="_blank" rel="noopener noreferrer">Created by Mohan Wadia</a>
+
+    <div id="sa2-hover-tooltip" class="sa2-tooltip"
+        style="position:fixed; display:none; z-index:2000; pointer-events:none; max-width:220px;"></div>
+    <div id="route-hover-tooltip" class="sa2-tooltip"
+        style="position:fixed; display:none; z-index:2000; pointer-events:none; max-width:240px;"></div>
+
+    <div id="panel">
+        <div class="panel-head">
+            <p class="eyebrow">Melbourne Transit</p>
+            <h1>Bus &amp; Tram Routes</h1>
+            <p class="sub"><span id="route-count">–</span> routes · PTV GTFS schedule data</p>
+        </div>
+
+        <div class="search-wrap">
+            <input id="search" type="text" placeholder="Search by number or destination…" autocomplete="off">
+        </div>
+
+        <div id="list"></div>
+
+        <div id="detail"></div>
+
+        <div class="credit">
+            Route paths from <a
+                href="https://discover.data.vic.gov.au/dataset/timetable-and-geographic-information-gtfs"
+                target="_blank" rel="noopener">PTV GTFS timetable data</a>, Dept. of Transport &amp; Planning Victoria.
+            Basemap © <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a>, © <a
+                href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>
+            contributors.
+        </div>
+    </div>
+
+    <div id="freq-control">
+        <div class="freq-control-head">
+            <p class="freq-label">Map settings</p>
+            <button type="button" class="detail-close-btn" id="settings-close-btn"
+                aria-label="Collapse settings panel">×</button>
+        </div>
+
+        <div class="freq-control-body">
+        <div id="line-colour-control">
+            <p class="freq-label">Line colour</p>
+            <select id="freq-select">
+                <option value="weekday_am_peak">Weekday AM Peak</option>
+                <option value="weekday_midday" selected>Weekday Midday</option>
+                <option value="weekday_offpeak">Weekday Evening</option>
+                <option value="saturday_midday">Saturday Midday</option>
+                <option value="sunday_midday">Sunday Midday</option>
+            </select>
+            <div class="freq-legend" id="freq-legend"></div>
+            <a class="sa2-legend-caption" href="https://ptmapmelb.com/frequencyfinder/" target="_blank" rel="noopener noreferrer" style="display: block; margin-top: 8px; color: var(--text-muted); text-decoration: none;">Data provided via FrequencyFinder. Frequency may vary across a route.</a>
+        </div>
+
+        <div id="line-width-control">
+            <p class="freq-label">Line width</p>
+            <select id="width-select">
+                <option value="off">Off (uniform)</option>
+                <option value="mode">Mode</option>
+                <option value="frequency" selected>Frequency</option>
+                <option value="mode_frequency">Mode + Frequency</option>
+            </select>
+        </div>
+
+        <div id="type-control">
+            <p class="freq-label">Route type</p>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" class="route-type-toggle" data-type="bus" checked>
+                <span>Bus</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" class="route-type-toggle" data-type="tram" checked>
+                <span>Tram</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" id="train-toggle-input" checked>
+                <span>Train</span>
+            </label>
+        </div>
+
+        <div id="sa2-control">
+            <p class="freq-label">Choropleth</p>
+            <select id="sa2-select">
+                <option value="" selected>Off</option>
+                <option value="pt400">Any PT within 400m</option>
+                <option value="pt800hq">High-quality PT within 800m</option>
+                <option value="low_quality_pt_only">Low-quality PT only</option>
+                <option value="seifa_decile">SEIFA decile</option>
+                <option value="dwelling_density">Dwelling Density</option>
+                <option value="num_vehicles">Number of Vehicles</option>
+                <option value="household_income">Household Income</option>
+
+            </select>
+            <div class="sa2-legend" id="sa2-legend">
+                <div class="sa2-gradient-bar" id="sa2-gradient-bar"></div>
+                <div class="sa2-legend-labels">
+                    <span id="sa2-legend-min">–</span>
+                    <span id="sa2-legend-max">–</span>
+                </div>
+                <div class="sa2-legend-caption" id="sa2-legend-caption"></div>
+            </div>
+        </div>
+
+        <div id="dots-control">
+            <p class="freq-label">Dot Density</p>
+            <label class="sa2-hover-toggle">
+                <span class="dots-circle" style="background-color: #22aa44;"></span>
+                <input type="checkbox" class="dots-access-checkbox" data-metric="served_pt800hq" value="served_pt800hq">
+                <span>High-Quality PT Access</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <span class="dots-circle" style="background-color: #ffaa33;"></span>
+                <input type="checkbox" class="dots-access-checkbox" data-metric="low_quality_only" value="low_quality_only">
+                <span>Low-Quality PT Access</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <span class="dots-circle" style="background-color: #aa2222;"></span>
+                <input type="checkbox" class="dots-access-checkbox" data-metric="isolated_pt400" value="isolated_pt400">
+                <span>No PT Access</span>
+            </label>
+            <div class="sa2-legend" id="dots-legend">
+                <div class="dots-ratio" id="dots-ratio"></div>
+            </div>
+        </div>
+
+        <div id="configure-control">
+            <p class="freq-label">Configure</p>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" id="sa2-hover-toggle-input" checked>
+                <span>Show hover details</span>
+            </label>
+            <label class="sa2-hover-toggle">
+                <input type="checkbox" id="zoom-on-click-toggle-input" checked>
+                <span>Zoom in on click</span>
+            </label>
+        </div>
+        </div>
+    </div>
+
+    <div id="settings-mini" class="settings-mini" role="button" tabindex="0" aria-label="Expand map settings panel">
+        <p class="settings-mini-title">Map settings</p>
+        <div class="settings-mini-summary" id="settings-mini-summary"></div>
+    </div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+    <script src="app.js"></script>
+
+</body>
+
+</html>
